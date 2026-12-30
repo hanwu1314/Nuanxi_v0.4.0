@@ -48,6 +48,8 @@ API 服务账号、模型权重、开发者凭据和参考音频均需用户自�
 
 「本地语音」可选择云端或独立 ASR/TTS；已有 ComfyUI 环境的用户可选择其 Python 解释器与模型目录，按界面探测。OmniVoice 可选择合法授权的参考音频和文字转录。显存和 AMD 支持取决于 PyTorch/驱动与模型；可先用云 ASR 和系统朗读验证。详情见 [本地语音说明](docs/本地语音使用说明.txt)。
 
+独立语音可选 `auto`、`cpu` 或 `gpu`。本次更新优化 Windows ROCm 环境下的 CPU 推理，保留 AMD 显卡加速。CPU 合成按实际进度判断超时，长句持续推进时可超过 120 秒。升级后请在「接口设置」退出桌宠并重新启动。
+
 ## 数据、隐私及排错
 
 - 默认不录音、不截图、不写入长期记忆。启用后资料保存在 `%LOCALAPPDATA%\WhaleBuddy\memory.json`（普通本地 JSON，并非加密），选择性相关记忆随私聊请求发送给你配置的接口。请勿保存敏感资料；关闭自动学习/聊天记录可减少保存内容。
@@ -60,6 +62,8 @@ API 服务账号、模型权重、开发者凭据和参考音频均需用户自�
 ## 开发
 
 `app.py` 管理界面与状态，`core.py` 发起模型请求，`memory_store.py` 和 `memory_ui.py` 管理长期记忆。OBS 与 B 站相关功能位于 `livestream.py`，窗口采集位于 `platform_win.py`，本地语音位于 `standalone_voice.py` 和 `voice_worker.py`。
+
+用 `python tests/test_voice.py -v` 检查语音超时、停止与空闲回收逻辑。使用已装 PyTorch 的语音解释器可运行相应的数值和设备分支测试，无需下载模型。
 
 ## 许可证
 

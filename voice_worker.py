@@ -7,11 +7,78 @@ os.environ["HF_DATASETS_OFFLINE"]="1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"]="1"
 import sys
 import base64
+from contextlib import contextmanager, nullcontext
 import gc
 import importlib.util
 import io
 import json
 from pathlib import Path
+
+
+def cpu_kernels_available(torch):
+    # Windows ROCm wheels can use OpenBLAS instead of MKL for dense CPU ops.
+    # Leave the normal CPU wheels and all GPU tensors on their native path.
+    return (sys.platform=="win32" and not torch.backends.mkl.is_available()
+            and torch.backends.mkldnn.is_available() and torch.backends.mkldnn.enabled
+            and hasattr(torch.overrides,"TorchFunctionMode"))
+
+
+def masked_attention(query, key, value, mask, scale):
+    """FP32 inference only. Bound the score buffer even for long replies."""
+    import torch
+    kt=key.numpy().swapaxes(-1,-2)
+    values=value.numpy()
+    outputs=[]
+    if scale is None:
+        scale=query.shape[-1] ** -0.5
+    for start in range(0,query.shape[-2],256):
+        rows=slice(start,start+256)
+        bias=mask if mask.shape[-2]==1 else mask[...,rows,:]
+        scores=torch.from_numpy(query[...,rows,:].numpy() @ kt).mul_(scale)
+        if bias.dtype==torch.bool:
+            scores.masked_fill_(~bias,-torch.inf)
+        else:
+            scores.add_(bias)
+        # Fully masked rows contribute zero, matching SDPA.
+        weights=scores.softmax(dim=-1).nan_to_num_(nan=0.)
+        outputs.append(torch.from_numpy(weights.numpy() @ values))
+    return outputs[0] if len(outputs)==1 else torch.cat(outputs,dim=-2)
+
+
+@contextmanager
+def inference_kernels(device):
+    """Scope CPU acceleration to this inference, without patching torch or the model."""
+    import torch
+    if device!="cpu" or not cpu_kernels_available(torch):
+        yield
+        return
+    from torch.nn import functional as F
+
+    class VoiceCPU(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self,func,types,args=(),kwargs=None):
+            kw=kwargs or {}
+            if func is F.linear and len(args)>=2:
+                x,w=args[:2]
+                if (x.device.type=="cpu" and x.ndim>=2 and x.numel()
+                        and x.dtype==w.dtype==torch.float32 and not x.is_mkldnn):
+                    return F.linear(x.to_mkldnn(),*args[1:],**kw).to_dense()
+            if func is F.scaled_dot_product_attention and len(args)==3:
+                q,k,v=args
+                mask=kw.get("attn_mask")
+                if (mask is not None and mask.ndim>=2 and q.ndim==k.ndim==v.ndim==4
+                        and q.device.type=="cpu" and q.dtype==k.dtype==v.dtype==torch.float32
+                        and q.shape[1]==k.shape[1]==v.shape[1] and q.shape[-2]>1
+                        and not kw.get("is_causal") and not kw.get("dropout_p")
+                        and kw.keys() <= {"attn_mask","scale","is_causal","dropout_p","enable_gqa"}):
+                    return masked_attention(q,k,v,mask,kw.get("scale"))
+            return func(*args,**kw)
+
+    # Avoid the CPU flash-attention performance cliff for long, unmasked ASR input.
+    backend=nullcontext()
+    if hasattr(torch.nn,"attention") and hasattr(torch.nn.attention,"sdpa_kernel"):
+        backend=torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
+    with backend,VoiceCPU():
+        yield
 
 
 def native_asr_available():
@@ -62,7 +129,8 @@ def resolve_model(path, family):
 
 
 class Runtime:
-    def __init__(self):
+    def __init__(self,progress=None):
+        self.progress=progress
         self.model=None;self.key=None;self.prompt=None;self.prompt_key=None
     def probe(self, cfg):
         results={}
@@ -107,6 +175,8 @@ class Runtime:
         import torch
         path=resolve_model(cfg["asr_model" if family=="Qwen3-ASR" else "tts_model"],family)
         device,dtype=self.device(cfg.get("device","auto"))
+        if device=="cpu" and cpu_kernels_available(torch) and torch.get_num_threads()>6:
+            torch.set_num_threads(6)
         key=(family,path,device,dtype)
         if key!=self.key:
             self.release()
@@ -131,7 +201,7 @@ class Runtime:
         samples,rate=sf.read(io.BytesIO(wav),dtype="float32")
         model=self.model_for("Qwen3-ASR",cfg)
         if getattr(samples,"ndim",1)>1:samples=samples.mean(axis=1)
-        with torch.inference_mode():
+        with torch.inference_mode(),inference_kernels(self.key[2]):
             if isinstance(model,NativeASR):
                 return {"text":model.transcribe(samples,rate)[:1000]}
             result=model.transcribe(audio=(samples,rate),language=None)
@@ -148,7 +218,7 @@ class Runtime:
         speed=max(.7,min(2.,float(cfg.get("speed",1.3))))
         model=self.model_for("OmniVoice",cfg)
         key=(str(ref.resolve()),ref.stat().st_mtime_ns,ref_text)
-        with torch.inference_mode():
+        with torch.inference_mode(),inference_kernels(self.key[2]):
             kwargs={"text":text,"num_step":step,"speed":speed,"guidance_scale":2.0}
             if hasattr(model,"create_voice_clone_prompt"):
                 import inspect
@@ -162,7 +232,13 @@ class Runtime:
                 kwargs["voice_clone_prompt"]=self.prompt
             else:
                 kwargs.update(ref_audio=str(ref),ref_text=ref_text)
-            audio=model.generate(**kwargs)
+            hook=None
+            if self.key[2]=="cpu" and self.progress and hasattr(model,"register_forward_hook"):
+                hook=model.register_forward_hook(lambda *_: self.progress())
+            try:
+                audio=model.generate(**kwargs)
+            finally:
+                if hook is not None:hook.remove()
         out=io.BytesIO()
         sf.write(out,audio[0],int(model.sampling_rate or 24000),format="WAV",subtype="PCM_16")
         wav=out.getvalue()
@@ -177,10 +253,16 @@ class Runtime:
         raise ValueError("未知的本地语音请求。")
 
 def main():
+    # NumPy's small batched attention products should not start an extra
+    # thread pool alongside PyTorch. This setting is local to the worker.
+    os.environ["OPENBLAS_NUM_THREADS"]="1"
     protocol=sys.stdout
     # Libraries may emit logs to stdout. Keep our IPC channel JSON-only.
     sys.stdout=sys.stderr
-    runtime=Runtime()
+    def progress():
+        protocol.write('{"progress":"tts_step"}\n')
+        protocol.flush()
+    runtime=Runtime(progress)
     for line in sys.stdin:
         try:
             msg=json.loads(line);response={"ok":True,"result":runtime.dispatch(msg)}

@@ -10,6 +10,19 @@ import threading
 import time
 
 ROOT=Path(__file__).resolve().parent
+TTS_STEP={"progress":"tts_step"}
+TTS_TOTAL_LIMIT=900
+
+def wait_for_result(messages,op,timeout):
+    """Only completed CPU synthesis passes renew the stall timeout."""
+    end=time.monotonic()+(TTS_TOTAL_LIMIT if op=="tts" else timeout)
+    while True:
+        remaining=end-time.monotonic()
+        if remaining<=0:raise queue.Empty
+        result=messages.get(timeout=min(timeout,remaining))
+        if op=="tts" and result==TTS_STEP:continue
+        return result
+
 @dataclass(frozen=True)
 class VoiceConfig:
     python:str=""
@@ -63,7 +76,8 @@ class StandaloneVoice:
         with self._lock:self._close_locked()
     def _idle_close(self,p):
         with self._lock:
-            if self._process is p:self._close_locked()
+            if self._process is p and self._timer is threading.current_thread():
+                self._close_locked()
     def _ensure(self,cfg):
         path=str(Path(cfg.python).resolve())
         if self._process and (self._process.poll() is not None or self._path!=path):self._close_locked()
@@ -85,7 +99,7 @@ class StandaloneVoice:
                     for line in p.stdout:
                         try:
                             obj=json.loads(line)
-                            if isinstance(obj,dict) and "ok" in obj:messages.put(obj)
+                            if isinstance(obj,dict) and ("ok" in obj or obj==TTS_STEP):messages.put(obj)
                         except ValueError:pass
                 finally:
                     messages.put(None)
@@ -102,7 +116,7 @@ class StandaloneVoice:
             try:
                 p.stdin.write(json.dumps({"op":op,"config":asdict(cfg),**payload},ensure_ascii=True)+"\n")
                 p.stdin.flush()
-                result=messages.get(timeout=timeout)
+                result=wait_for_result(messages,op,timeout)
                 if result is None:raise ValueError("独立语音进程提前退出，请检测 Python 环境。")
                 if not result.get("ok"):raise ValueError(result.get("error","本地语音失败。"))
                 return result["result"]
