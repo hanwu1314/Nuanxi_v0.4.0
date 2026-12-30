@@ -3,12 +3,14 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from comfy_asr import ComfyASR, DEFAULT_URL, DEFAULT_MODELS
-from standalone_voice import StandaloneVoice, VoiceConfig, DirectASR, find_python, find_models
+from standalone_voice import (StandaloneVoice, VoiceConfig, DirectASR, find_python, find_models,
+                              VOICE_MODES, RESIDENT, BALANCED, CUSTOM, idle_label, check_idle)
+from voice_memory import VoiceMemory
 from core import Api, Config, changed
 import platform_win as win
 import secret_store
 from audio import Recorder, Speaker
-from hotkeys import Hotkeys
+from hotkeys import Hotkeys, ACTIONS, DEFAULT_KEYS, KEYS, MODIFIERS, parse_keys
 from memory_store import MemoryStore
 from memory_ui import MemoryPanel
 from livestream import Stage, BiliClient, PublicQueue, Danmaku
@@ -37,6 +39,8 @@ class App:
         self.root=root; self.demo=demo; self.events=queue.Queue()
         self.recorder=Recorder(); self.speaker=Speaker(); self.hotkeys=Hotkeys(self.events)
         self.local_runtime=StandaloneVoice();self.local_speech_cancel=threading.Event();self.local_speech_active=False;self.voice_panel=None
+        self.meter=VoiceMemory();self.warm_cancel=threading.Event();self.warm_error=""
+        self.key_panel=None;self.key_pending=False
         self.history=[]; self.targets=[]; self.target=None; self.watching=False
         self.watch_epoch=0; self.watch_count=0; self.approved_capture=None; self.last_thumb=None; self.last_scan=0
         self.busy=False; self.speaking=False; self.mic=False; self.closed=False
@@ -50,7 +54,9 @@ class App:
         self.q_character=False;self.public_speaking=False;self.private_stage_active=False
         self.action_mode="idle";self.action_until=0;self.action_frame_start=0; self.actor_mode=""
         self.init_ui()
-        self.hotkeys.start()
+        self.hotkeys.start(self.bindings)
+        self.root.after(400,self.refresh_voice)
+        if not demo:self.root.after(850,self.startup_voice)
         self.root.after(100,self.read_events)
         self.root.after(500,self.tick)
         self.root.after(70,self.draw_pet)
@@ -58,19 +64,36 @@ class App:
 
     def load_settings(self):
         default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"cloud","asr_backend_version":1,"stage_private_voice":False,"comfy_url":DEFAULT_URL,"comfy_models":DEFAULT_MODELS,"comfy_workflow":"","local_python":"","direct_asr_model":DEFAULT_MODELS,"direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
+        default.update(voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS))
         try:
             stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
             default.update({k:v for k,v in stored.items() if k in default})
             if not stored.get("asr_backend_version"):default["asr_backend"]="cloud"
         except (OSError,ValueError,AttributeError): pass
+        try:default["voice_idle"]=check_idle(int(default["voice_idle"]))
+        except (TypeError,ValueError):default["voice_idle"]=BALANCED
+        try:parse_keys(default["hotkeys"])
+        except ValueError:default["hotkeys"]=dict(DEFAULT_KEYS)
         return default
 
     def save_settings(self):
+        try:self.read_idle()
+        except ValueError as e:
+            self.status.set(str(e))
+            if self.voice_panel:self.direct_status.set(str(e))
+            return False
         try:secret_store.scope(self.endpoint.get())
         except ValueError:
             self.status.set("设置未保存。请填写有效接口根地址，不要在地址中包含凭据或查询参数。")
             return False
         self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":self.interval_value(),"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":1,"stage_private_voice":self.stage_private_voice.get(),"comfy_url":self.comfy_url.get(),"comfy_models":self.comfy_models.get(),"comfy_workflow":self.comfy_workflow.get(),"local_python":self.local_python.get(),"direct_asr_model":self.direct_asr_model.get(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
+        self.settings["hotkeys"]=dict(self.bindings)
+        self.local_runtime.set_idle(self.read_idle())
+        saved=self.write_settings()
+        if self.voice_panel:self.direct_status.set("设置已保存。" if saved else "写入失败，仅本次会话有效。")
+        return saved
+
+    def write_settings(self):
         try:
             SETTING_PATH.parent.mkdir(parents=True,exist_ok=True)
             temporary=SETTING_PATH.with_suffix(".tmp")
@@ -86,6 +109,9 @@ class App:
         # Keep the bottom controls accessible on shorter screens and at high DPI.
         page=ttk.Frame(self.nb)
         self.nb.add(page,text=title)
+        return self.scroll_body(page,self.panel,padding)
+
+    def scroll_body(self,page,window,padding=12):
         canvas=tk.Canvas(page,bg=BG,highlightthickness=0,width=1,height=1)
         bar=ttk.Scrollbar(page,orient="vertical",command=canvas.yview)
         canvas.configure(yscrollcommand=bar.set)
@@ -107,7 +133,7 @@ class App:
             if not bar.winfo_ismapped() or not str(event.widget).startswith(str(page)+"."):return
             if isinstance(event.widget,(tk.Text,ttk.Treeview,ttk.Combobox)):return
             canvas.yview_scroll(-int(event.delta/120),"units")
-        self.panel.bind("<MouseWheel>",wheel,add="+")
+        window.bind("<MouseWheel>",wheel,add="+")
         canvas.bind("<Configure>",resize)
         content.bind("<Configure>",resize)
         return content
@@ -155,6 +181,12 @@ class App:
         self.voice_steps=tk.StringVar(value=str(self.settings["voice_steps"]))
         self.voice_speed=tk.StringVar(value=str(self.settings["voice_speed"]))
         self.voice_idle=tk.StringVar(value=str(self.settings["voice_idle"]))
+        self.voice_mode=tk.StringVar(value=idle_label(self.settings["voice_idle"]))
+        self.voice_info=tk.StringVar(value="语音未加载")
+        self.bindings=dict(self.settings["hotkeys"])
+        self.key_hint=tk.StringVar()
+        self.quick_label=tk.StringVar()
+        self.refresh_key_labels()
         self.interval=tk.StringVar(value=str(self.settings["interval"]))
         self.openai_style=tk.BooleanVar(value=bool(self.settings["openai_style"]))
         self.voice=tk.BooleanVar(value=bool(self.settings["voice"]))
@@ -179,7 +211,9 @@ class App:
         style.map("TNotebook.Tab",background=[("selected","#304D61")],foreground=[("selected",INK)])
         self.panel.grid_columnconfigure(0,weight=1); self.panel.grid_rowconfigure(2,weight=1)
         header=ttk.Frame(self.panel,padding=(16,8));header.grid(row=0,column=0,sticky="ew")
+        ttk.Button(header,text="快捷键设置",command=self.open_keys).pack(side="right")
         ttk.Label(header,textvariable=self.statusline,style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(header,textvariable=self.voice_info,style="Muted.TLabel").pack(anchor="w")
         self.nb=ttk.Notebook(self.panel); self.nb.grid(row=2,column=0,sticky="nsew",padx=12)
         chat=self.add_tab("  对话  "); game=self.add_tab("  游戏陪看  "); conf=self.add_tab("  接口设置  ")
         live=self.add_tab(" B站直播 ")
@@ -189,7 +223,7 @@ class App:
         mem=self.add_tab(" 记忆/人格 ",10)
         self.memory_panel=MemoryPanel(mem,self.memory,self.status)
         chat.grid_columnconfigure(0,weight=1);chat.grid_rowconfigure(1,weight=1)
-        ttk.Label(chat,text="打字：Ctrl + Shift + F7 ｜ 说话：Ctrl + Shift + F8 ｜ 紧急停止：Ctrl + Shift + F9",style="Muted.TLabel",wraplength=510).grid(row=0,column=0,sticky="ew",pady=(0,8))
+        ttk.Label(chat,textvariable=self.key_hint,style="Muted.TLabel",wraplength=550).grid(row=0,column=0,sticky="ew",pady=(0,8))
         self.logbox=tk.Text(chat,wrap="word",width=30,height=6,state="disabled",background=PANEL,foreground=INK,relief="flat",font=("Microsoft YaHei UI",11),padx=12,pady=12)
         self.logbox.grid(row=1,column=0,sticky="nsew")
         self.logbox.tag_config("pet",foreground=AQUA); self.logbox.tag_config("you",foreground=ACCENT);self.logbox.tag_config("notice",foreground=MUTE)
@@ -206,7 +240,7 @@ class App:
         ttk.Checkbutton(chat,text="OBS 舞台开启时也朗读私聊（直播可能收音）",variable=self.stage_private_voice).grid(row=4,column=0,sticky="w",pady=5)
         ttk.Checkbutton(chat,text="在 OBS 舞台显示我的聊天回复（仅 AI 回复，直播可能公开）",variable=self.share_private,command=self.private_share_changed).grid(row=5,column=0,sticky="w",pady=3)
         actions=ttk.Frame(chat);actions.grid(row=6,column=0,sticky="ew",pady=3)
-        ttk.Button(actions,text="快捷聊天 (Ctrl+Shift+F7)",command=self.toggle_quick).pack(side="left",fill="x",expand=True,padx=(0,4))
+        ttk.Button(actions,textvariable=self.quick_label,command=self.toggle_quick).pack(side="left",fill="x",expand=True,padx=(0,4))
         ttk.Button(actions,text="测试聊天接口",command=self.test_chat).pack(side="left",fill="x",expand=True)
         row=ttk.Frame(chat);row.grid(row=7,column=0,sticky="ew",pady=(4,0))
         ttk.Label(row,text="动作：").pack(side="left")
@@ -258,6 +292,68 @@ class App:
         self.toggle_character_default()
         self.init_quick()
         self.open_panel()
+
+    def refresh_key_labels(self):
+        self.key_hint.set("  ｜  ".join(f"{label}  {self.bindings[action]}" for label,action in
+                        zip(("打字","说话","紧急停止"),ACTIONS)))
+        self.quick_label.set(f"快捷聊天 ({self.bindings['text_hotkey']})")
+
+    def open_keys(self):
+        if self.key_panel:
+            self.key_panel.deiconify();self.key_panel.lift()
+            return
+        q=self.key_panel=tk.Toplevel(self.panel)
+        q.title("暖汐 · 快捷键设置");q.configure(bg=BG);q.resizable(False,False)
+        q.transient(self.panel)
+        q.protocol("WM_DELETE_WINDOW",q.withdraw)
+        form=ttk.Frame(q,padding=18);form.pack(fill="both",expand=True)
+        ttk.Label(form,text="全局快捷键",style="Heading.TLabel").grid(row=0,column=0,columnspan=5,sticky="w")
+        ttk.Label(form,text="勾选组合键，再选择主键。F1–F12 可单独使用，其他键需搭配 Ctrl 或 Alt。",
+                  style="Muted.TLabel",wraplength=430).grid(row=1,column=0,columnspan=5,sticky="w",pady=(5,12))
+        self.key_fields={}
+        for i,(action,title) in enumerate(ACTIONS.items(),2):
+            ttk.Label(form,text=title).grid(row=i,column=0,sticky="w",padx=(0,18),pady=10)
+            flags={m:tk.BooleanVar() for m in MODIFIERS}
+            key=tk.StringVar()
+            self.key_fields[action]=(flags,key)
+            for col,(m,var) in enumerate(flags.items(),1):
+                ttk.Checkbutton(form,text=m,variable=var).grid(row=i,column=col,padx=4,sticky="w")
+            ttk.Combobox(form,textvariable=key,values=list(KEYS),width=10,state="readonly").grid(row=i,column=4,padx=(12,0))
+        self.fill_keys(self.bindings)
+        self.key_status=tk.StringVar(value="保存后立即生效。冲突时保留原有按键。")
+        ttk.Label(form,textvariable=self.key_status,style="Muted.TLabel",wraplength=430).grid(row=5,column=0,columnspan=5,sticky="w",pady=10)
+        ttk.Button(form,text="恢复默认",command=lambda:self.fill_keys(DEFAULT_KEYS)).grid(row=6,column=0,sticky="ew",padx=(0,8))
+        self.key_apply=ttk.Button(form,text="保存并应用",style="Accent.TButton",command=self.apply_keys)
+        self.key_apply.grid(row=6,column=1,columnspan=4,sticky="ew")
+        q.after(120,self.apply_capture_protection)
+
+    def fill_keys(self,values):
+        for action,(flags,key) in self.key_fields.items():
+            *mods,name=values[action].split("+")
+            key.set(name)
+            for m,var in flags.items():var.set(m in mods)
+        if hasattr(self,"key_status"):self.key_status.set("点击「保存并应用」确认恢复默认。")
+
+    def apply_keys(self):
+        if self.key_pending:return
+        wanted={k:"+".join([m for m,var in flags.items() if var.get()]+[key.get()])
+                for k,(flags,key) in self.key_fields.items()}
+        try:self.hotkeys.change(wanted)
+        except ValueError as exc:
+            self.key_status.set(str(exc));return
+        self.key_pending=True
+        self.key_apply.state(["disabled"])
+        self.key_status.set("正在检查 Windows 快捷键占用…")
+
+    def keys_applied(self,settings,error):
+        self.key_pending=False
+        self.key_apply.state(["!disabled"])
+        if error:self.key_status.set(error);return
+        self.bindings=settings
+        self.settings["hotkeys"]=dict(settings)
+        self.refresh_key_labels()
+        msg="快捷键已保存并生效。" if self.write_settings() else "快捷键已更改，保存失败，仅本次会话有效。"
+        self.status.set(msg);self.key_status.set(msg)
 
     def init_quick(self):
         q=tk.Toplevel(self.root);self.quick_popup=q;q.withdraw();q.title("暖汐 · 快捷聊天")
@@ -314,6 +410,7 @@ class App:
         ttk.Radiobutton(tab,text="独立 Qwen3-ASR（不启动 ComfyUI）",variable=self.asr_backend,value="direct").pack(anchor="w",pady=4)
         ttk.Radiobutton(tab,text="本地 ComfyUI / Qwen3-ASR（旧模式）",variable=self.asr_backend,value="local").pack(anchor="w",pady=3)
         ttk.Button(tab,text="独立语音 / OmniVoice 自定义音色设置",style="Accent.TButton",command=self.open_voice_panel).pack(fill="x",pady=4)
+        self.voice_controls(tab)
         ttk.Radiobutton(tab,text="云端 ASR（当前推荐；上传录音，可能收费）",variable=self.asr_backend,value="cloud").pack(anchor="w",pady=3)
         for title,var in (("ComfyUI 本机地址",self.comfy_url),("Qwen3-ASR 模型目录",self.comfy_models),("API 工作流 JSON（可选）",self.comfy_workflow)):
             ttk.Label(tab,text=title).pack(anchor="w",pady=(9,2))
@@ -346,9 +443,106 @@ class App:
             except Exception as e:result=str(e)
             self.events.put(("asr_detect",result))
         threading.Thread(target=work,daemon=True).start()
+    def voice_controls(self,parent):
+        row=ttk.Frame(parent);row.pack(fill="x",pady=(3,6))
+        ttk.Label(row,textvariable=self.voice_info,style="Muted.TLabel").pack(side="left")
+        ttk.Button(row,text="释放显存",command=self.release_voice).pack(side="right")
+        ttk.Button(row,text="预热",command=self.preheat).pack(side="right",padx=5)
+
+    def read_idle(self):
+        mode=self.voice_mode.get()
+        if mode in VOICE_MODES:return VOICE_MODES[mode]
+        try:delay=int(self.voice_idle.get())
+        except ValueError:raise ValueError("空闲退出秒数请填写 0–3600 的整数。") from None
+        if delay<0:raise ValueError("自定义时间不能为负。常驻请选择极速模式。")
+        return check_idle(delay)
+
+    def choose_mode(self,event=None):
+        mode=self.voice_mode.get()
+        if mode==CUSTOM:
+            if self.voice_idle.get()=="-1":self.voice_idle.set("120")
+            self.idle_group.pack(side="left",padx=8)
+        else:
+            self.idle_group.pack_forget()
+            self.voice_idle.set(str(VOICE_MODES[mode]))
+        self.mode_info.set({
+            RESIDENT:"启动时后台预热，常驻到手动释放、紧急停止或退出。",
+            BALANCED:"启动时后台预热，空闲 10 分钟后释放。推荐日常聊天使用。",
+            25:"用到时加载，空闲 25 秒后释放。适合显存紧张的游戏。"
+        }.get(VOICE_MODES.get(mode),"按需加载，0 秒表示立即释放。范围为 0–3600 秒。"))
+        if event is not None:
+            self.local_runtime.set_idle(self.read_idle())
+            self.direct_status.set("当前模式已切换，点「保存」可在下次启动时继续使用。")
+            if mode in VOICE_MODES and self.read_idle() in (RESIDENT,BALANCED):self.startup_voice()
+
+    def startup_voice(self):
+        if self.closed or self.demo or self.warm_cancel.is_set():return
+        if self.voice_mode.get() not in VOICE_MODES:return
+        if self.read_idle() in (RESIDENT,BALANCED) and not self.local_runtime.snapshot()[0]:
+            self.preheat(automatic=True)
+
+    def preheat(self,automatic=False):
+        if self.busy or self.speaking or self.mic or self.local_runtime.snapshot()[1]:
+            if not automatic:self.status.set("请等当前任务完成后再预热。")
+            return
+        if self.tts_backend.get()=="omni" and (self.voice.get() or not automatic):
+            family="OmniVoice"
+        elif self.asr_backend.get()=="direct":family="Qwen3-ASR"
+        elif not automatic:family="OmniVoice"
+        else:return
+        try:
+            cfg=self.snapshot_voice_config()
+            if not cfg.idle_seconds:raise ValueError("当前设置会立即释放模型，请先选择其他模式。")
+            path=cfg.tts_model if family=="OmniVoice" else cfg.asr_model
+            if not path or not Path(path).is_dir():raise ValueError("请先选择本地模型目录。")
+        except ValueError as exc:
+            self.status.set(str(exc))
+            if self.voice_panel:self.direct_status.set(str(exc))
+            return
+        self.warm_error=""
+        self.warm_cancel.set()
+        token=self.warm_cancel=threading.Event()
+        def work():
+            try:
+                self.local_runtime.warmup(cfg,family,token)
+            except Exception as e:
+                if not token.is_set():self.events.put(("warm_failed",(token,str(e)[:250])))
+        threading.Thread(target=work,daemon=True).start()
+
+    def refresh_voice(self):
+        if self.closed:return
+        pid,op,model,deadline=self.local_runtime.snapshot()
+        size=self.meter.read(pid)
+        if not pid:
+            text=self.warm_error or "独立语音未加载"
+        else:
+            text={"warmup":"预热中","probe":"检测中","asr":"识别中","tts":"合成中"}.get(op,model or "语音进程")
+            if not op:
+                if deadline is None:text+=" · 常驻"
+                else:
+                    seconds=max(0,math.ceil(deadline-time.monotonic()))
+                    text+=f" · {seconds//60}:{seconds%60:02d} 后释放"
+        size_text="不可用" if size is None else f"{size/(1024**3):.2f} GB"
+        self.voice_info.set(f"{text}  |  显存 {size_text}")
+        self.root.after(1000,self.refresh_voice)
+
+    def release_voice(self):
+        self.warm_cancel.set()
+        self.warm_error=""
+        if self.local_speech_active:
+            self.speech_id+=1;self.speaking=False;self.public_speaking=False
+            self.stop_audio()
+        if self.job_kind=="asr" and self.asr_backend.get()=="direct":
+            self.job_id+=1;self.finish_job()
+        self.local_runtime.close()
+        msg="已停止独立语音进程，下次使用时重新加载。"
+        self.status.set(msg)
+        if self.voice_panel:self.direct_status.set(msg)
+
     def snapshot_voice_config(self):
         try:steps=int(self.voice_steps.get());speed=float(self.voice_speed.get());idle=int(self.voice_idle.get())
         except ValueError:raise ValueError("生成步数、语速、空闲秒数必须为数字。")
+        idle=self.read_idle()
         return VoiceConfig(self.local_python.get().strip(),self.direct_asr_model.get().strip(),
             self.direct_tts_model.get().strip(),self.reference.get().strip(),self.ref_text.get().strip(),
             self.local_device.get(),steps,speed,idle).checked()
@@ -356,9 +550,12 @@ class App:
         if self.voice_panel is not None:
             self.voice_panel.deiconify();self.voice_panel.lift();win.exclude_from_capture(self.voice_panel.winfo_id(),self.protect_capture.get());return
         q=tk.Toplevel(self.panel);self.voice_panel=q
-        q.title("独立语音 · Qwen3-ASR / OmniVoice");q.geometry("665x690");q.configure(bg=BG)
+        q.title("独立语音 · Qwen3-ASR / OmniVoice")
+        scale=max(1.,q.winfo_fpixels("1i")/96)
+        q.geometry(f"{min(int(700*scale),q.winfo_screenwidth()-35)}x{min(int(775*scale),q.winfo_screenheight()-95)}")
+        q.configure(bg=BG)
         q.protocol("WM_DELETE_WINDOW",q.withdraw)
-        form=ttk.Frame(q,padding=12);form.pack(fill="both",expand=True)
+        form=self.scroll_body(q,q)
         ttk.Label(form,text="本地语音 · 不启动 ComfyUI",style="Heading.TLabel").pack(anchor="w")
         for label,var,kind in (("整合包实际使用的 python.exe",self.local_python,"python"),
                 ("Qwen3-ASR 模型目录",self.direct_asr_model,"folder"),
@@ -378,12 +575,22 @@ class App:
         ttk.Entry(row,textvariable=self.voice_steps,width=5).pack(side="left")
         ttk.Label(row,text="语速：").pack(side="left",padx=(8,0))
         ttk.Entry(row,textvariable=self.voice_speed,width=5).pack(side="left")
-        ttk.Label(row,text="空闲退出秒数：").pack(side="left",padx=(8,0))
-        ttk.Entry(row,textvariable=self.voice_idle,width=5).pack(side="left")
+        row=ttk.Frame(form);row.pack(fill="x",pady=(2,4))
+        ttk.Label(row,text="显存模式  ").pack(side="left")
+        self.mode_combo=ttk.Combobox(row,state="readonly",values=[*VOICE_MODES,CUSTOM],textvariable=self.voice_mode,width=20)
+        self.mode_combo.pack(side="left")
+        self.mode_combo.bind("<<ComboboxSelected>>",self.choose_mode)
+        self.idle_group=ttk.Frame(row)
+        ttk.Entry(self.idle_group,textvariable=self.voice_idle,width=6).pack(side="left")
+        ttk.Label(self.idle_group,text=" 秒后退出").pack(side="left")
+        self.mode_info=tk.StringVar()
+        ttk.Label(form,textvariable=self.mode_info,style="Muted.TLabel").pack(anchor="w")
+        self.choose_mode()
+        self.voice_controls(form)
         row=ttk.Frame(form);row.pack(fill="x",pady=2)
         ttk.Radiobutton(row,text="朗读：OmniVoice 克隆",value="omni",variable=self.tts_backend).pack(side="left")
         ttk.Radiobutton(row,text="系统朗读",value="system",variable=self.tts_backend).pack(side="left",padx=8)
-        ttk.Label(form,text="先检测环境，再试听。ASR 可继续走云端；独立模型空闲后退出（0＝立即释放），不自动下载。GPU 不兼容时可选 CPU；CPU 可能较慢。",wraplength=620,style="Muted.TLabel").pack(anchor="w",pady=5)
+        ttk.Label(form,text="试听只测试克隆音色。聊天朗读请选 OmniVoice 并保存。显存仅统计本实例的独立语音进程。",wraplength=620,style="Muted.TLabel").pack(anchor="w",pady=5)
         row=ttk.Frame(form);row.pack(fill="x")
         ttk.Button(row,text="检测 Python / 模型",command=self.probe_voice,style="Accent.TButton").pack(side="left",fill="x",expand=True)
         ttk.Button(row,text="试听克隆音色",command=self.preview_voice).pack(side="left",padx=4)
@@ -659,7 +866,8 @@ class App:
         b=win.exclude_from_capture(self.panel.winfo_id(),enabled)
         c=win.exclude_from_capture(self.quick_popup.winfo_id(),enabled) if self.quick_open else True
         d=win.exclude_from_capture(self.voice_panel.winfo_id(),enabled) if self.voice_panel is not None else True
-        return a and b and c and d
+        e=win.exclude_from_capture(self.key_panel.winfo_id(),enabled) if self.key_panel is not None else True
+        return a and b and c and d and e
     def toggle_capture_protection(self):
         if not self.protect_capture.get():
             self.suspend_private_output()
@@ -781,6 +989,7 @@ class App:
         self.busy=False;self.job_kind="";self.job_deadline=0
     def cancel_current(self,detail="已取消等待、暂停陪看和公开弹幕回复。可重新打字或说话；已发送请求可能仍在处理。"):
         old_kind=self.job_kind
+        self.warm_cancel.set();self.warm_error=""
         self.local_runtime.close()
         self.job_id+=1;self.finish_job();self.public_pending=False
         if old_kind=="public":self.stage_update("idle")
@@ -958,7 +1167,7 @@ class App:
         def work():
             try:
                 if cfg:
-                    wav=self.local_runtime.synthesize(cfg,reply)
+                    wav=self.local_runtime.synthesize(cfg,reply,cancel)
                     if not cancel.is_set():self.speaker.play_wave(wav,cancel)
                 else:self.speaker.speak(reply)
                 if preview and not cancel.is_set():self.events.put(("voice_probe","试听完成。"))
@@ -987,6 +1196,13 @@ class App:
             elif kind=="mic_hotkey":self.toggle_mic()
             elif kind=="stop_hotkey":
                 self.close_quick();self.cancel_current();self.mute()
+            elif kind=="keys_applied":self.keys_applied(*payload)
+            elif kind=="warm_failed":
+                token,error=payload
+                if token is self.warm_cancel and not token.is_set():
+                    self.warm_error="语音预热失败"
+                    self.status.set("语音预热失败。"+error)
+                    if self.voice_panel:self.direct_status.set(self.status.get())
             elif kind=="notice":self.status.set(payload)
             elif kind=="asr_detect":self.asr_status.set(payload)
             elif kind=="voice_probe":
@@ -1056,6 +1272,7 @@ class App:
                     elif usertext:self.private_stage("talk",reply)
                     self.show_reply(reply,public=publish)
     def close(self):
+        self.warm_cancel.set();self.meter.close()
         self.closed=True;self.stop_watch();self.hotkeys.stop();self.recorder.cancel();self.stop_audio();self.local_runtime.close()
         self.stop_live();self.stage.close();self.key.set("");self.root.destroy()
 

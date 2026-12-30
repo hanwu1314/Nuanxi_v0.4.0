@@ -248,6 +248,26 @@ class Runtime:
         cfg=msg.get("config",{})
         op=msg.get("op")
         if op=="probe":return self.probe(cfg)
+        if op=="warmup":
+            family=msg["family"]
+            if family not in ("OmniVoice","Qwen3-ASR"):raise ValueError("预热模型无效。")
+            model=self.model_for(family,cfg)
+            # Initialize GPU kernels silently. Never open the user's reference or microphone.
+            warmed=False
+            if family=="OmniVoice" and self.key[2]!="cpu":
+                import torch
+                import numpy as np
+                rate=int(model.sampling_rate or 24000)
+                silence=np.zeros((1,rate),dtype=np.float32)
+                try:
+                    with torch.inference_mode():
+                        model.generate(text="你好。",ref_audio=(silence,rate),ref_text="测试。",
+                                       num_step=2,preprocess_prompt=False,postprocess_output=False)
+                    warmed=True
+                except (TypeError,ValueError,AttributeError):
+                    # Older implementations may require a file or voiced input.
+                    pass
+            return {"model":family,"device":self.key[2],"gpu_warmed":warmed}
         if op=="asr":return self.asr(cfg,msg["audio"])
         if op=="tts":return self.tts(cfg,msg["text"])
         raise ValueError("未知的本地语音请求。")
