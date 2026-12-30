@@ -22,6 +22,41 @@ BG="#131F32"; PANEL="#1E2E46"; INK="#E7F1FF"; MUTE="#A7BBD2"; AQUA="#FFB17A"; AC
 VERSION="0.4.0"
 SETTING_PATH=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"WhaleBuddy"/"settings.json"
 
+CHAT_DEFAULTS = {
+    "deepseek": ("https://api.deepseek.com", "deepseek-flash", "DeepSeek ASR（自动）", False),
+    "openai": ("https://api.openai.com/v1", "gpt-5.4-mini", "gpt-transcribe", True),
+}
+PROFILE_FIELDS = ("endpoint", "model", "stt_model", "openai_style")
+
+
+def profile_kind(endpoint):
+    if not isinstance(endpoint,str):return None
+    try:
+        scope=secret_store.scope(endpoint)
+    except ValueError:
+        return None
+    if scope=="https://api.deepseek.com":return "deepseek"
+    if scope in ("https://api.openai.com","https://api.openai.com/v1"):return "openai"
+    return "compatible"
+
+
+def chat_profiles(previous, active):
+    """Remember settings only. Older installations have just the active profile."""
+    profiles={}
+    def add(record,expected=None):
+        if not isinstance(record,dict):return
+        kind=profile_kind(record.get("endpoint"))
+        if not kind or (expected and kind!=expected):return
+        if not all(isinstance(record.get(k),str) for k in PROFILE_FIELDS[:3]):return
+        if not isinstance(record.get("openai_style"),bool):return
+        profiles[kind]={k:record[k] for k in PROFILE_FIELDS}
+    if isinstance(previous,dict):
+        for kind in ("deepseek","openai","compatible"):
+            add(previous.get(kind),kind)
+    add(active)
+    return profiles
+
+
 def desktop_frame(image, color_key=True):
     """Win32/Tk uses color-key transparency, not per-pixel-alpha windows.
 
@@ -70,7 +105,7 @@ class App:
     def load_settings(self):
         default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"off","asr_backend_version":2,"stage_private_voice":False,"local_python":"","direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
         default.update(SPEECH_DEFAULTS)
-        default.update(voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS))
+        default.update(voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
         try:
             stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
             default.update({k:v for k,v in stored.items() if k in default})
@@ -81,6 +116,7 @@ class App:
                 default["tts_backend"]="system"
             default["flash_background"]=default["flash_background"] is True
         except (OSError,ValueError,AttributeError): pass
+        default["chat_profiles"]=chat_profiles(default["chat_profiles"],default)
         try:default["voice_idle"]=check_idle(int(default["voice_idle"]))
         except (TypeError,ValueError):default["voice_idle"]=BALANCED
         try:parse_keys(default["hotkeys"])
@@ -97,7 +133,9 @@ class App:
         except ValueError:
             self.status.set("设置未保存。请填写有效接口根地址，不要在地址中包含凭据或查询参数。")
             return False
+        previous=self.settings.get("chat_profiles")
         self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":self.interval_value(),"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":2,"stage_private_voice":self.stage_private_voice.get(),"local_python":self.local_python.get().strip(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
+        self.settings["chat_profiles"]=chat_profiles(previous,self.settings)
         self.settings.update(speech_settings)
         self.settings["hotkeys"]=dict(self.bindings)
         self.local_runtime.set_idle(self.read_idle())
@@ -278,6 +316,7 @@ class App:
         presets=ttk.Frame(conf);presets.grid(row=0,column=0,sticky="ew",pady=(0,6))
         ttk.Button(presets,text="DeepSeek 一键配置",style="Accent.TButton",command=self.deepseek_preset).pack(side="left",fill="x",expand=True,padx=(0,5))
         ttk.Button(presets,text="OpenAI 配置",command=self.openai_preset).pack(side="left",fill="x",expand=True)
+        ttk.Button(presets,text="OpenAI 官方",command=self.official_openai_preset).pack(side="left",fill="x",expand=True,padx=(5,0))
         for i,(label,var,secret) in enumerate(fields):
             ttk.Label(conf,text=label).grid(row=i*2+1,column=0,sticky="w",pady=(8,3))
             if secret:
@@ -289,7 +328,11 @@ class App:
             else:
                 ttk.Entry(conf,textvariable=var).grid(row=i*2+2,column=0,sticky="ew",ipady=4)
         ttk.Checkbutton(conf,text="OpenAI 参数（兼容服务若报 400 可取消勾选）",variable=self.openai_style).grid(row=9,column=0,sticky="w",pady=8)
-        ttk.Label(conf,text="DeepSeek Flash 支持聊天和识图。在“语音设置”中分别选择麦克风识别与回复朗读。",wraplength=510,style="Muted.TLabel").grid(row=10,column=0,sticky="w")
+        self.profile_hint=tk.StringVar()
+        ttk.Label(conf,textvariable=self.profile_hint,wraplength=510,style="Muted.TLabel").grid(row=10,column=0,sticky="w")
+        self.endpoint.trace_add("write",self.update_profile_hint)
+        self.model.trace_add("write",self.update_profile_hint)
+        self.update_profile_hint()
         ttk.Button(conf,text="保存非敏感设置",style="Accent.TButton",command=self.save_settings).grid(row=11,column=0,sticky="ew",pady=(10,4))
         ttk.Button(conf,text="离线体验（模拟对话，不识图）",command=self.toggle_demo).grid(row=12,column=0,sticky="ew",pady=4)
         ttk.Button(conf,text="退出桌宠",command=self.close).grid(row=13,column=0,sticky="ew",pady=4)
@@ -752,32 +795,66 @@ class App:
 
     @staticmethod
     def env_key(endpoint):
-        from urllib.parse import urlsplit
-        try: hostname=urlsplit(endpoint.strip()).hostname
-        except ValueError:return ""
-        if hostname=="api.deepseek.com":return os.environ.get("DEEPSEEK_API_KEY","")
-        if hostname=="api.openai.com":return os.environ.get("OPENAI_API_KEY","")
+        kind=profile_kind(endpoint)
+        if kind=="deepseek":return os.environ.get("DEEPSEEK_API_KEY","")
+        if kind=="openai":return os.environ.get("OPENAI_API_KEY","")
         return ""
+
+    def update_profile_hint(self,*_):
+        address=self.endpoint.get().strip()
+        try:scope=secret_store.scope(address)
+        except ValueError:scope=""
+        if scope=="https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1":
+            hint="当前为百炼 Token Plan。「OpenAI 配置」保留此地址和密钥。"
+            if self.model.get().strip()==CHAT_DEFAULTS["openai"][1]:
+                hint+="聊天模型仍是 OpenAI 预设，请按套餐核对模型 ID。"
+        elif profile_kind(address)=="compatible":
+            hint="「OpenAI 配置」保留当前兼容地址和模型。切换到官方地址请点「OpenAI 官方」。"
+        elif "compatible" in self.settings["chat_profiles"]:
+            hint="点击「OpenAI 配置」可恢复上次保存的兼容接口。每个地址单独记住 Key。"
+        else:
+            hint="使用百炼等兼容服务时，填入服务地址、模型和 Key，点「记住 Key」。未设置兼容服务时使用官方预设。"
+        self.profile_hint.set(hint)
+
     def endpoint_changed(self,*_):
         if self.endpoint.get().strip()==self.previous_endpoint.strip():return
         if self.busy or self.mic or self.speaking:
             self.endpoint.set(self.previous_endpoint)
             self.status.set("请先结束本次对话再切换接口。")
             return
+        previous=self.previous_endpoint
         self.previous_endpoint=self.endpoint.get()
+        try:
+            if secret_store.scope(previous)==secret_store.scope(self.previous_endpoint):return
+        except ValueError:pass
         # Never send old provider credentials or transcript context to a new provider.
         self.key.set("");self.history.clear();self.speech_ui.last=""
         self.stop_watch();self.stop_live()
         self.status.set("接口已切换：输入该服务的 Key，或点击“读取”。")
-    def set_preset(self,endpoint,model,stt,oa):
+
+    def set_preset(self,kind):
         if self.busy or self.mic or self.speaking:
             self.status.set("请先结束本次对话再切换接口。");return
-        self.stop_watch();self.stop_live()
-        if self.endpoint.get().strip()!=endpoint:
-            self.endpoint.set(endpoint)
-            self.key.set(secret_store.load_key(endpoint) or self.env_key(endpoint))
+        current=self.endpoint.get().strip()
+        # A second click on this profile must leave edited fields and unsaved keys alone.
+        if profile_kind(current)==kind:
+            if not self.key.get().strip():
+                self.key.set(secret_store.load_key(current) or self.env_key(current))
+            self.status.set("已保留当前地址、模型和 Key。" if self.key.get().strip() else
+                            "已保留当前地址和模型。此地址没有可读取的 Key，请输入后点「记住 Key」。")
+            return
+        saved=self.settings["chat_profiles"].get(kind)
+        if saved:
+            endpoint,model,stt,oa=(saved[k] for k in PROFILE_FIELDS)
+        else:
+            endpoint,model,stt,oa=CHAT_DEFAULTS[kind]
+        # endpoint_changed clears the previous credentials and private conversation.
+        self.endpoint.set(endpoint)
+        self.key.set(secret_store.load_key(endpoint) or self.env_key(endpoint))
         self.model.set(model);self.stt_model.set(stt);self.openai_style.set(oa)
-        self.status.set("配置已填好。可记住 Key 或保存非敏感设置。")
+        self.status.set("已切换接口并读取对应的 Key。" if self.key.get().strip() else
+                        "此地址没有已保存的 Key。请填写该服务的 Key，其他接口的密钥仍保留。")
+
     def remember_key(self):
         try:
             c=self.snapshot_config()
@@ -801,9 +878,22 @@ class App:
         except (OSError,ValueError):
             self.status.set("无法清除已记住 Key；请检查 Windows 存储权限。")
     def deepseek_preset(self):
-        self.set_preset("https://api.deepseek.com","deepseek-flash","DeepSeek ASR（自动）",False)
+        self.set_preset("deepseek")
+
     def openai_preset(self):
-        self.set_preset("https://api.openai.com/v1","gpt-5.4-mini","gpt-transcribe",True)
+        current=self.endpoint.get().strip()
+        kind=profile_kind(current)
+        if current and not kind:
+            self.status.set("当前地址无效，输入内容已保留。请更正地址或点「OpenAI 官方」。")
+            return
+        if kind=="compatible" or "compatible" in self.settings["chat_profiles"]:
+            self.set_preset("compatible")
+        else:
+            self.official_openai_preset()
+
+    def official_openai_preset(self):
+        self.set_preset("openai")
+
     def interval_value(self):
         try: return max(15,min(300,int(self.interval.get())))
         except ValueError:return 30
