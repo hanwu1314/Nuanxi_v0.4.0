@@ -1,0 +1,5 @@
+Pillow>=10.4,<13
+sounddevice>=0.5,<1
+
+websocket-client>=1.8,<2
+brotli>=1.1,<2

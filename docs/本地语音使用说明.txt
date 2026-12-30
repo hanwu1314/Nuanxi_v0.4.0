@@ -1,0 +1,11 @@
+暖汐 · 本地语音
+控制台「本地语音」可以分别选择 ASR 和 TTS：云端 ASR、ComfyUI Qwen3-ASR、独立 Qwen3-ASR；Windows 系统朗读或独立 OmniVoice。
+独立运行无需启动 ComfyUI，前提是已有环境正确安装相关模型依赖与模型权重。
+1. 在「独立语音 / OmniVoice 自定义音色设置」中选择已有 Python 环境（例如 python_embeded\python.exe 或 venv\Scripts\python.exe）。
+2. 选择实际 Qwen3-ASR 或 OmniVoice 模型目录（包含配置及权重）。不会自动下载模型。
+3. OmniVoice 选择已获授权的参考音频并填写逐字参考文本。初次用自动设备、16 步、1.3 倍速，按音质调整。
+4. 检测环境、试听，再选择 ASR/TTS 后保存。语音进程空闲默认 25 秒退出；0 表示立即释放。
+5. AMD GPU 支持取决于既有 PyTorch、驱动和模型；自动设备可能为 CPU，建议先使用云 ASR + 系统朗读确认整体流程。
+若选择 ComfyUI ASR：启动自己的 ComfyUI 服务、填写地址与模型路径，检测节点。也可导出已验证的纯 ASR 工作流 API JSON，选取后检测。程序不会清空其他任务或强制中断。
+独立模式选择 Python 后会尝试查找相邻的 ComfyUI/models 目录，只填入空白项。手动核对路径。Qwen3-ASR 的 -hf 模型可使用带原生 qwen3_asr 支持的 Transformers、SciPy、PyTorch 和 soundfile，旧环境仍可使用 qwen_asr 包。
+Windows 测试中，自动设备在 RX 7800 XT 上完成了独立识别与合成。CPU 合成可能超过 120 秒等待时间。首次加载模型可能较慢。此包不附带模型、参考音频或私人音色。

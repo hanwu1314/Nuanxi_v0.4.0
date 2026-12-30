@@ -1,0 +1,193 @@
+"""Independent local Qwen3-ASR / OmniVoice worker. No ComfyUI server, no remote audio."""
+import os
+# Never auto-download weights in this worker.
+os.environ["HF_HUB_OFFLINE"]="1"
+os.environ["TRANSFORMERS_OFFLINE"]="1"
+os.environ["HF_DATASETS_OFFLINE"]="1"
+os.environ["HF_HUB_DISABLE_TELEMETRY"]="1"
+import sys
+import base64
+import gc
+import importlib.util
+import io
+import json
+from pathlib import Path
+
+
+def native_asr_available():
+    try:
+        return importlib.util.find_spec("transformers.models.qwen3_asr") is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
+class NativeASR:
+    """Support HF-native Qwen3-ASR weights in recent Transformers builds."""
+    def __init__(self, path, device, dtype):
+        from transformers import AutoProcessor, AutoModelForMultimodalLM
+        self.processor = AutoProcessor.from_pretrained(path, local_files_only=True)
+        self.model = AutoModelForMultimodalLM.from_pretrained(
+            path, dtype=dtype, device_map=device, local_files_only=True
+        ).eval()
+
+    def transcribe(self, samples, rate):
+        if rate != 16000:
+            from math import gcd
+            from scipy.signal import resample_poly
+            divisor = gcd(rate, 16000)
+            samples = resample_poly(samples, 16000 // divisor, rate // divisor)
+        inputs = self.processor.apply_transcription_request(audio=samples, prompt="暖汐")
+        inputs = inputs.to(self.model.device, self.model.dtype)
+        ids = self.model.generate(**inputs, max_new_tokens=256)
+        tokens = ids[:, inputs["input_ids"].shape[1]:]
+        result = self.processor.decode(tokens, return_format="parsed")[0]
+        return (result.get("transcription", "") if isinstance(result, dict) else str(result)).strip()
+
+
+def resolve_model(path, family):
+    p=Path(path).expanduser()
+    if not path or not p.is_dir():raise ValueError(f"{family} 模型目录不存在，请选择包含 config.json 和权重的文件夹。")
+    def valid(d):
+        return (d/"config.json").is_file() and any(d.glob("*.safetensors"))
+    if valid(p):return str(p.resolve())
+    dirs=[d for d in p.iterdir() if d.is_dir() and valid(d)]
+    if family=="Qwen3-ASR":
+        dirs=[d for d in dirs if "asr" in d.name.lower() and "aligner" not in d.name.lower()]
+        dirs.sort(key=lambda d: ("0.6b" not in d.name.lower(),d.name.lower()))
+    else:
+        dirs=[d for d in dirs if "omnivoice" in d.name.lower()]
+        dirs.sort(key=lambda d: ("bf16" not in d.name.lower(),d.name.lower()))
+    if not dirs:raise ValueError(f"{family} 未找到完整的本地模型（config.json + safetensors）；不会自动下载。")
+    return str(dirs[0].resolve())
+
+
+class Runtime:
+    def __init__(self):
+        self.model=None;self.key=None;self.prompt=None;self.prompt_key=None
+    def probe(self, cfg):
+        results={}
+        for mod in ("torch","transformers","soundfile","qwen_asr","omnivoice"):
+            try:results[mod]=bool(importlib.util.find_spec(mod))
+            except Exception:results[mod]=False
+        import torch
+        if native_asr_available():
+            results["Qwen3-ASR (Transformers)"]=True
+            if not results["qwen_asr"]:
+                del results["qwen_asr"]
+        for mod,attr in (("omnivoice","OmniVoice"),("qwen_asr","Qwen3ASRModel"),("soundfile","read")):
+            if results.get(mod):
+                try:getattr(importlib.import_module(mod),attr)
+                except Exception as e:results[mod]=type(e).__name__+": "+str(e)[:180]
+        gpu=torch.cuda.is_available()
+        name=torch.cuda.get_device_name(0) if gpu else "未通过 PyTorch 检测到 GPU"
+        paths={}
+        for family,k in (("Qwen3-ASR","asr_model"),("OmniVoice","tts_model")):
+            try:paths[family]=resolve_model(cfg.get(k,""),family)
+            except Exception as e:paths[family]=str(e)
+        return {"python":sys.executable,"torch":str(torch.__version__),"hip":str(getattr(torch.version,"hip",None)),
+                "gpu":name,"modules":results,"models":paths}
+    def device(self, requested):
+        import torch
+        if requested=="cpu":return "cpu",torch.float32
+        if requested=="gpu" and not torch.cuda.is_available():
+            raise ValueError("当前 Python 的 PyTorch 没有检测到兼容 GPU。可改用 CPU，或选择实际运行 ComfyUI 的 Python 环境。")
+        if torch.cuda.is_available():
+            # fp16 is the documented portable GPU choice. ROCm/ZLUDA may expose the cuda API.
+            return "cuda:0",torch.float16
+        return "cpu",torch.float32
+    def release(self):
+        self.prompt=None;self.prompt_key=None;self.model=None;self.key=None
+        gc.collect()
+        if "torch" in sys.modules:
+            try:
+                import torch
+                if torch.cuda.is_available():torch.cuda.empty_cache()
+            except Exception:pass
+    def model_for(self, family, cfg):
+        import torch
+        path=resolve_model(cfg["asr_model" if family=="Qwen3-ASR" else "tts_model"],family)
+        device,dtype=self.device(cfg.get("device","auto"))
+        key=(family,path,device,dtype)
+        if key!=self.key:
+            self.release()
+            if family=="Qwen3-ASR":
+                if native_asr_available() and ("-hf" in Path(path).name.lower()
+                                              or not importlib.util.find_spec("qwen_asr")):
+                    self.model=NativeASR(path,device,dtype)
+                else:
+                    from qwen_asr import Qwen3ASRModel
+                    self.model=Qwen3ASRModel.from_pretrained(path,device_map=device,dtype=dtype,
+                        max_inference_batch_size=1,max_new_tokens=256,local_files_only=True)
+            else:
+                from omnivoice import OmniVoice
+                self.model=OmniVoice.from_pretrained(path,device_map=device,dtype=dtype,local_files_only=True)
+            self.key=key
+        return self.model
+    def asr(self,cfg,data):
+        import soundfile as sf
+        import torch
+        wav=base64.b64decode(data,validate=True)
+        if not wav or len(wav)>8*1024*1024:raise ValueError("录音过长或无效。")
+        samples,rate=sf.read(io.BytesIO(wav),dtype="float32")
+        model=self.model_for("Qwen3-ASR",cfg)
+        if getattr(samples,"ndim",1)>1:samples=samples.mean(axis=1)
+        with torch.inference_mode():
+            if isinstance(model,NativeASR):
+                return {"text":model.transcribe(samples,rate)[:1000]}
+            result=model.transcribe(audio=(samples,rate),language=None)
+        return {"text":str(result[0].text).strip()[:1000] if result else ""}
+    def tts(self,cfg,text):
+        import torch
+        import soundfile as sf
+        ref=Path(cfg.get("reference",""))
+        ref_text=cfg.get("ref_text","").strip()
+        if not ref.is_file():raise ValueError("请选择本地参考音频 WAV/MP3。")
+        if not ref_text:raise ValueError("请输入参考音频实际说出的文字，避免另加载 Whisper。")
+        if not text.strip() or len(text)>500:raise ValueError("朗读文字须为 1–500 字。")
+        step=max(8,min(64,int(cfg.get("steps",16))))
+        speed=max(.7,min(2.,float(cfg.get("speed",1.3))))
+        model=self.model_for("OmniVoice",cfg)
+        key=(str(ref.resolve()),ref.stat().st_mtime_ns,ref_text)
+        with torch.inference_mode():
+            kwargs={"text":text,"num_step":step,"speed":speed,"guidance_scale":2.0}
+            if hasattr(model,"create_voice_clone_prompt"):
+                import inspect
+                parameters=inspect.signature(model.generate).parameters
+                reusable="voice_clone_prompt" in parameters or any(p.kind==inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+            else:reusable=False
+            if reusable:
+                if self.prompt_key!=key:
+                    self.prompt=model.create_voice_clone_prompt(ref_audio=str(ref),ref_text=ref_text)
+                    self.prompt_key=key
+                kwargs["voice_clone_prompt"]=self.prompt
+            else:
+                kwargs.update(ref_audio=str(ref),ref_text=ref_text)
+            audio=model.generate(**kwargs)
+        out=io.BytesIO()
+        sf.write(out,audio[0],int(model.sampling_rate or 24000),format="WAV",subtype="PCM_16")
+        wav=out.getvalue()
+        if not wav or len(wav)>8*1024*1024:raise ValueError("生成音频为空或过大。")
+        return {"wav":base64.b64encode(wav).decode("ascii")}
+    def dispatch(self,msg):
+        cfg=msg.get("config",{})
+        op=msg.get("op")
+        if op=="probe":return self.probe(cfg)
+        if op=="asr":return self.asr(cfg,msg["audio"])
+        if op=="tts":return self.tts(cfg,msg["text"])
+        raise ValueError("未知的本地语音请求。")
+
+def main():
+    protocol=sys.stdout
+    # Libraries may emit logs to stdout. Keep our IPC channel JSON-only.
+    sys.stdout=sys.stderr
+    runtime=Runtime()
+    for line in sys.stdin:
+        try:
+            msg=json.loads(line);response={"ok":True,"result":runtime.dispatch(msg)}
+        except Exception as e:
+            runtime.release()
+            response={"ok":False,"error":f"{type(e).__name__}: {str(e)[:550]}"}
+        protocol.write(json.dumps(response,ensure_ascii=True)+"\n");protocol.flush()
+    runtime.release()
+
+if __name__=="__main__":main()

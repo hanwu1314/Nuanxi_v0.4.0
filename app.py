@@ -1,0 +1,1067 @@
+import os, sys, math, json, time, threading, queue, webbrowser
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from comfy_asr import ComfyASR, DEFAULT_URL, DEFAULT_MODELS
+from standalone_voice import StandaloneVoice, VoiceConfig, DirectASR, find_python, find_models
+from core import Api, Config, changed
+import platform_win as win
+import secret_store
+from audio import Recorder, Speaker
+from hotkeys import Hotkeys
+from memory_store import MemoryStore
+from memory_ui import MemoryPanel
+from livestream import Stage, BiliClient, PublicQueue, Danmaku
+from PIL import Image, ImageTk, ImageSequence
+
+BG="#131F32"; PANEL="#1E2E46"; INK="#E7F1FF"; MUTE="#A7BBD2"; AQUA="#FFB17A"; ACCENT="#F9C659"; TRANS="#FF00FF"
+VERSION="0.4.0"
+SETTING_PATH=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"WhaleBuddy"/"settings.json"
+
+def desktop_frame(image, color_key=True):
+    """Win32/Tk uses color-key transparency, not per-pixel-alpha windows.
+
+    Tk otherwise blends semi-transparent edge pixels with #FF00FF before
+    Windows removes the exact key color, leaving a purple/magenta outline.
+    Keep the authored RGB and cut the alpha at its midpoint for desktop only.
+    OBS still renders the untouched original alpha WebM assets.
+    """
+    frame=image.convert("RGBA")
+    if color_key:
+        frame.putalpha(frame.getchannel("A").point([0]*128+[255]*128))
+    return frame
+
+
+class App:
+    def __init__(self,root,demo=False):
+        self.root=root; self.demo=demo; self.events=queue.Queue()
+        self.recorder=Recorder(); self.speaker=Speaker(); self.hotkeys=Hotkeys(self.events)
+        self.local_runtime=StandaloneVoice();self.local_speech_cancel=threading.Event();self.local_speech_active=False;self.voice_panel=None
+        self.history=[]; self.targets=[]; self.target=None; self.watching=False
+        self.watch_epoch=0; self.watch_count=0; self.approved_capture=None; self.last_thumb=None; self.last_scan=0
+        self.busy=False; self.speaking=False; self.mic=False; self.closed=False
+        self.job_id=0; self.private_job_id=None; self.job_kind=""; self.job_deadline=0; self.speech_id=0
+        self.quick_open=False;self.quick_previous=None;self.quick_popup=None
+        self.after_once=None; self.watch_seconds=30; self.last_spoke=0
+        self.settings=self.load_settings(); self.memory=MemoryStore(SETTING_PATH.parent/"memory.json"); self.frame=0; self.bubble="点我，陪你打游戏！"
+        self.bubble_until=0; self.bubble_public=False; self.drag_origin=None
+        self.stage=Stage(); self.public=PublicQueue();self.bili=None;self.live_epoch=0;self.live_active=False
+        self.public_pending=False;self.live_status=None;self.actor_frames={};self.actor_timing={}
+        self.q_character=False;self.public_speaking=False;self.private_stage_active=False
+        self.action_mode="idle";self.action_until=0;self.action_frame_start=0; self.actor_mode=""
+        self.init_ui()
+        self.hotkeys.start()
+        self.root.after(100,self.read_events)
+        self.root.after(500,self.tick)
+        self.root.after(70,self.draw_pet)
+        self.root.protocol("WM_DELETE_WINDOW",self.close)
+
+    def load_settings(self):
+        default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"cloud","asr_backend_version":1,"stage_private_voice":False,"comfy_url":DEFAULT_URL,"comfy_models":DEFAULT_MODELS,"comfy_workflow":"","local_python":"","direct_asr_model":DEFAULT_MODELS,"direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
+        try:
+            stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
+            default.update({k:v for k,v in stored.items() if k in default})
+            if not stored.get("asr_backend_version"):default["asr_backend"]="cloud"
+        except (OSError,ValueError,AttributeError): pass
+        return default
+
+    def save_settings(self):
+        try:secret_store.scope(self.endpoint.get())
+        except ValueError:
+            self.status.set("设置未保存。请填写有效接口根地址，不要在地址中包含凭据或查询参数。")
+            return False
+        self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":self.interval_value(),"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":1,"stage_private_voice":self.stage_private_voice.get(),"comfy_url":self.comfy_url.get(),"comfy_models":self.comfy_models.get(),"comfy_workflow":self.comfy_workflow.get(),"local_python":self.local_python.get(),"direct_asr_model":self.direct_asr_model.get(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
+        try:
+            SETTING_PATH.parent.mkdir(parents=True,exist_ok=True)
+            temporary=SETTING_PATH.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self.settings,ensure_ascii=False,indent=2),encoding="utf-8")
+            temporary.replace(SETTING_PATH)
+            self.status.set("非敏感设置已保存；Key 仅通过“记住 Key”单独加密保存。")
+            return True
+        except OSError:
+            self.status.set("无法保存设置，仍可使用本次会话。")
+            return False
+
+    def add_tab(self, title, padding=12):
+        # Keep the bottom controls accessible on shorter screens and at high DPI.
+        page=ttk.Frame(self.nb)
+        self.nb.add(page,text=title)
+        canvas=tk.Canvas(page,bg=BG,highlightthickness=0,width=1,height=1)
+        bar=ttk.Scrollbar(page,orient="vertical",command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(side="left",fill="both",expand=True)
+        content=ttk.Frame(canvas,padding=padding)
+        item=canvas.create_window(0,0,anchor="nw",window=content)
+        def resize(_):
+            w,h=canvas.winfo_width(),canvas.winfo_height()
+            required=content.winfo_reqheight()
+            if required>h:
+                if not bar.winfo_manager():bar.pack(side="right",fill="y",before=canvas)
+            elif bar.winfo_manager():
+                bar.pack_forget()
+                canvas.yview_moveto(0)
+            height=max(h,required)
+            canvas.itemconfigure(item,width=w,height=height)
+            canvas.configure(scrollregion=(0,0,w,height))
+        def wheel(event):
+            if not bar.winfo_ismapped() or not str(event.widget).startswith(str(page)+"."):return
+            if isinstance(event.widget,(tk.Text,ttk.Treeview,ttk.Combobox)):return
+            canvas.yview_scroll(-int(event.delta/120),"units")
+        self.panel.bind("<MouseWheel>",wheel,add="+")
+        canvas.bind("<Configure>",resize)
+        content.bind("<Configure>",resize)
+        return content
+
+    def init_ui(self):
+        r=self.root
+        r.title("暖汐 · 桌宠"); r.configure(bg=TRANS); r.overrideredirect(True)
+        r.attributes("-topmost",True)
+        if win.WINDOWS:
+            try:r.attributes("-transparentcolor",TRANS)
+            except tk.TclError:r.configure(bg=BG)
+        else: r.configure(bg=BG)
+        w,h=270,234
+        r.geometry(f"{w}x{h}+{max(0,r.winfo_screenwidth()-w-30)}+{max(0,r.winfo_screenheight()-h-100)}")
+        self.cv=tk.Canvas(r,width=w,height=h,bg=TRANS if win.WINDOWS else BG,highlightthickness=0)
+        self.cv.pack()
+        self.cv.bind("<ButtonPress-1>",self.pet_down); self.cv.bind("<B1-Motion>",self.pet_drag); self.cv.bind("<ButtonRelease-1>",self.pet_up)
+        self.cv.bind("<Button-3>",lambda _:self.open_panel())
+        self.panel=tk.Toplevel(r); self.panel.title("暖汐")
+        sw,sh=r.winfo_screenwidth(),r.winfo_screenheight()
+        scale=max(1.,r.winfo_fpixels("1i")/96)
+        pw,ph=min(sw-35,int(640*scale)),min(sh-110,int(880*scale))
+        self.panel.geometry(f"{pw}x{ph}+{max(0,(sw-pw)//2)}+{max(0,(sh-ph-80)//2)}")
+        self.panel.minsize(min(pw,605),min(ph,540)); self.panel.configure(bg=BG)
+        self.panel.protocol("WM_DELETE_WINDOW",lambda:self.panel.withdraw())
+        self.panel.withdraw()
+        self.status=tk.StringVar(value="待机 · 未录音 · 未发送游戏画面")
+        self.endpoint=tk.StringVar(value=self.settings["endpoint"])
+        self.key=tk.StringVar(value=secret_store.load_key(self.settings["endpoint"]) or self.env_key(self.settings["endpoint"]))
+        self.previous_endpoint=self.endpoint.get()
+        self.model=tk.StringVar(value=self.settings["model"])
+        self.stt_model=tk.StringVar(value=self.settings["stt_model"])
+        self.asr_backend=tk.StringVar(value=self.settings["asr_backend"])
+        self.comfy_url=tk.StringVar(value=self.settings["comfy_url"])
+        self.comfy_models=tk.StringVar(value=self.settings["comfy_models"])
+        self.comfy_workflow=tk.StringVar(value=self.settings["comfy_workflow"])
+        self.local_python=tk.StringVar(value=self.settings["local_python"])
+        self.direct_asr_model=tk.StringVar(value=self.settings["direct_asr_model"])
+        self.direct_tts_model=tk.StringVar(value=self.settings["direct_tts_model"])
+        self.suggest_voice_models()
+        self.reference=tk.StringVar(value=self.settings["reference"])
+        self.ref_text=tk.StringVar(value=self.settings["ref_text"])
+        self.local_device=tk.StringVar(value=self.settings["local_device"])
+        self.tts_backend=tk.StringVar(value=self.settings["tts_backend"])
+        self.voice_steps=tk.StringVar(value=str(self.settings["voice_steps"]))
+        self.voice_speed=tk.StringVar(value=str(self.settings["voice_speed"]))
+        self.voice_idle=tk.StringVar(value=str(self.settings["voice_idle"]))
+        self.interval=tk.StringVar(value=str(self.settings["interval"]))
+        self.openai_style=tk.BooleanVar(value=bool(self.settings["openai_style"]))
+        self.voice=tk.BooleanVar(value=bool(self.settings["voice"]))
+        self.stage_private_voice=tk.BooleanVar(value=bool(self.settings["stage_private_voice"]))
+        self.protect_capture=tk.BooleanVar(value=True)
+        self.obs_pet_capture=tk.BooleanVar(value=False);self.obs_capture_compat=tk.BooleanVar(value=False);self.obs_original_style=None
+        self.share_private=tk.BooleanVar(value=False)
+        self.watchlabel=tk.StringVar(value="开启自动陪看")
+        self.miclabel=tk.StringVar(value="🎙 开始说话")
+        self.targetlabel=tk.StringVar(value="")
+        self.statusline=tk.StringVar(value="画面 OFF   |   麦克风 OFF")
+        style=ttk.Style(self.panel)
+        try: style.theme_use("clam")
+        except tk.TclError: pass
+        style.configure("TFrame",background=BG); style.configure("TLabel",background=BG,foreground=INK,font=("Microsoft YaHei UI",10))
+        style.configure("Muted.TLabel",foreground=MUTE); style.configure("Heading.TLabel",foreground=AQUA,font=("Microsoft YaHei UI",16,"bold"))
+        style.configure("TButton",background=PANEL,foreground=INK,padding=7,font=("Microsoft YaHei UI",10))
+        style.map("TButton",background=[("active","#2C4562")],foreground=[("active","white")])
+        style.configure("Accent.TButton",background="#B65B31",foreground="white")
+        style.configure("TCheckbutton",background=BG,foreground=INK,font=("Microsoft YaHei UI",10))
+        style.configure("TNotebook",background=BG,borderwidth=0);style.configure("TNotebook.Tab",background=PANEL,foreground=MUTE,padding=(7,8))
+        style.map("TNotebook.Tab",background=[("selected","#304D61")],foreground=[("selected",INK)])
+        self.panel.grid_columnconfigure(0,weight=1); self.panel.grid_rowconfigure(2,weight=1)
+        header=ttk.Frame(self.panel,padding=(16,8));header.grid(row=0,column=0,sticky="ew")
+        ttk.Label(header,textvariable=self.statusline,style="Muted.TLabel").pack(anchor="w")
+        self.nb=ttk.Notebook(self.panel); self.nb.grid(row=2,column=0,sticky="nsew",padx=12)
+        chat=self.add_tab("  对话  "); game=self.add_tab("  游戏陪看  "); conf=self.add_tab("  接口设置  ")
+        live=self.add_tab(" B站直播 ")
+        self.init_live(live)
+        stt=self.add_tab(" 本地语音 ")
+        self.init_local_asr(stt)
+        mem=self.add_tab(" 记忆/人格 ",10)
+        self.memory_panel=MemoryPanel(mem,self.memory,self.status)
+        chat.grid_columnconfigure(0,weight=1);chat.grid_rowconfigure(1,weight=1)
+        ttk.Label(chat,text="打字：Ctrl + Shift + F7 ｜ 说话：Ctrl + Shift + F8 ｜ 紧急停止：Ctrl + Shift + F9",style="Muted.TLabel",wraplength=510).grid(row=0,column=0,sticky="ew",pady=(0,8))
+        self.logbox=tk.Text(chat,wrap="word",width=30,height=6,state="disabled",background=PANEL,foreground=INK,relief="flat",font=("Microsoft YaHei UI",11),padx=12,pady=12)
+        self.logbox.grid(row=1,column=0,sticky="nsew")
+        self.logbox.tag_config("pet",foreground=AQUA); self.logbox.tag_config("you",foreground=ACCENT);self.logbox.tag_config("notice",foreground=MUTE)
+        row=ttk.Frame(chat);row.grid(row=2,column=0,sticky="ew",pady=(10,0)); row.grid_columnconfigure(0,weight=1)
+        self.text=tk.Entry(row,font=("Microsoft YaHei UI",11),bg="#EDF6FF",fg="#172A40",relief="flat")
+        self.text.grid(row=0,column=0,sticky="ew",ipady=8);self.text.bind("<Return>",lambda _:self.send_text())
+        ttk.Button(row,text="发送",style="Accent.TButton",command=self.send_text).grid(row=0,column=1,padx=(7,0))
+        controls=ttk.Frame(chat);controls.grid(row=3,column=0,sticky="ew",pady=(8,0))
+        ttk.Button(controls,textvariable=self.miclabel,command=self.toggle_mic).pack(side="left")
+        ttk.Checkbutton(controls,text="语音朗读",variable=self.voice).pack(side="left",padx=6)
+        ttk.Button(controls,text="静音",command=self.mute).pack(side="left")
+        ttk.Button(controls,text="取消等待",command=self.cancel_current).pack(side="left",padx=3)
+        ttk.Button(controls,text="清空对话",command=self.clear_chat).pack(side="right")
+        ttk.Checkbutton(chat,text="OBS 舞台开启时也朗读私聊（直播可能收音）",variable=self.stage_private_voice).grid(row=4,column=0,sticky="w",pady=5)
+        ttk.Checkbutton(chat,text="在 OBS 舞台显示我的聊天回复（仅 AI 回复，直播可能公开）",variable=self.share_private,command=self.private_share_changed).grid(row=5,column=0,sticky="w",pady=3)
+        actions=ttk.Frame(chat);actions.grid(row=6,column=0,sticky="ew",pady=3)
+        ttk.Button(actions,text="快捷聊天 (Ctrl+Shift+F7)",command=self.toggle_quick).pack(side="left",fill="x",expand=True,padx=(0,4))
+        ttk.Button(actions,text="测试聊天接口",command=self.test_chat).pack(side="left",fill="x",expand=True)
+        row=ttk.Frame(chat);row.grid(row=7,column=0,sticky="ew",pady=(4,0))
+        ttk.Label(row,text="动作：").pack(side="left")
+        self.action_label=tk.StringVar(value="庆祝")
+        ttk.Combobox(row,textvariable=self.action_label,state="readonly",values=("待机","聊天","庆祝","受惊","思考","打瞌睡"),width=13).pack(side="left",padx=4)
+        ttk.Button(row,text="播放动作",command=self.preview_action).pack(side="left",padx=4)
+        self.add_log("暖汐","嗨！我是暖汐，给我接好 AI 接口，我就能陪你聊游戏啦。","pet")
+        ttk.Label(game,text="选定要看的游戏窗口",style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(game,text="只截取选中的、处于前台的游戏客户区；切出游戏会暂停。非前台不采集。画面中叠加的其他窗口也可能显示，勿在游戏窗口输入隐私信息。",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=8)
+        self.combo=ttk.Combobox(game,textvariable=self.targetlabel,state="readonly",font=("Microsoft YaHei UI",10)); self.combo.pack(fill="x")
+        self.combo.bind("<<ComboboxSelected>>",self.target_changed)
+        ttk.Button(game,text="刷新窗口列表",command=self.refresh_windows).pack(anchor="w",pady=8)
+        timer=ttk.Frame(game);timer.pack(fill="x",pady=(4,4))
+        ttk.Label(timer,text="观察间隔（15–300 秒）：").pack(side="left")
+        ttk.Entry(timer,textvariable=self.interval,width=6).pack(side="left",padx=4)
+        ttk.Label(game,text="仅在画面有明显变化时请求模型；最多 60 次 / 每次开关会话。模型判断不值得评论时保持安静。",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(4,10))
+        ttk.Button(game,textvariable=self.watchlabel,style="Accent.TButton",command=self.toggle_watch).pack(fill="x",pady=5)
+        ttk.Button(game,text="看一眼（3 秒后截图）",command=self.once).pack(fill="x",pady=5)
+        ttk.Button(game,text="停止陪看 / 取消待截图",command=self.stop_watch).pack(fill="x",pady=5)
+        ttk.Label(game,text="推荐游戏显示模式：无边框窗口。全屏独占模式可能无法捕获；不注入游戏、不模拟按键。",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=12)
+        fields=[("接口根地址（DeepSeek 无需 /v1）",self.endpoint,False),("API Key（默认仅本次运行，可记住）",self.key,True),("视觉聊天模型",self.model,False),("语音转文字模型",self.stt_model,False)]
+        conf.grid_columnconfigure(0,weight=1)
+        presets=ttk.Frame(conf);presets.grid(row=0,column=0,sticky="ew",pady=(0,6))
+        ttk.Button(presets,text="DeepSeek 一键配置",style="Accent.TButton",command=self.deepseek_preset).pack(side="left",fill="x",expand=True,padx=(0,5))
+        ttk.Button(presets,text="OpenAI 配置",command=self.openai_preset).pack(side="left",fill="x",expand=True)
+        for i,(label,var,secret) in enumerate(fields):
+            ttk.Label(conf,text=label).grid(row=i*2+1,column=0,sticky="w",pady=(8,3))
+            if secret:
+                row=ttk.Frame(conf);row.grid(row=i*2+2,column=0,sticky="ew")
+                ttk.Entry(row,textvariable=var,show="●").pack(side="left",fill="x",expand=True,ipady=4)
+                ttk.Button(row,text="记住 Key",command=self.remember_key).pack(side="left",padx=(4,0))
+                ttk.Button(row,text="读取",command=self.restore_key).pack(side="left",padx=(4,0))
+                ttk.Button(row,text="清除记住",command=self.forget_key).pack(side="left",padx=(4,0))
+            else:
+                ttk.Entry(conf,textvariable=var).grid(row=i*2+2,column=0,sticky="ew",ipady=4)
+        ttk.Checkbutton(conf,text="OpenAI 参数（兼容服务若报 400 可取消勾选）",variable=self.openai_style).grid(row=9,column=0,sticky="w",pady=8)
+        ttk.Label(conf,text="DeepSeek Flash 支持聊天和识图。语音识别可在“本地语音”选项卡独立切换；系统朗读为本地语音。",wraplength=510,style="Muted.TLabel").grid(row=10,column=0,sticky="w")
+        ttk.Button(conf,text="保存非敏感设置",style="Accent.TButton",command=self.save_settings).grid(row=11,column=0,sticky="ew",pady=(10,4))
+        ttk.Button(conf,text="离线体验（模拟对话，不识图）",command=self.toggle_demo).grid(row=12,column=0,sticky="ew",pady=4)
+        ttk.Button(conf,text="退出桌宠",command=self.close).grid(row=13,column=0,sticky="ew",pady=4)
+        footer=ttk.Frame(self.panel,padding=(16,8));footer.grid(row=3,column=0,sticky="ew")
+        footer.grid_columnconfigure(0,weight=1)
+        ttk.Label(footer,textvariable=self.status,style="Muted.TLabel",wraplength=440).grid(row=0,column=0,sticky="ew")
+        ttk.Button(footer,text="复制状态",command=self.copy_status).grid(row=0,column=1,padx=(5,0))
+        ttk.Checkbutton(footer,text="防截图保护（关闭后可用 Snipaste；暂停陪看）",variable=self.protect_capture,command=self.toggle_capture_protection).grid(row=1,column=0,columnspan=2,sticky="w",pady=5)
+        self.endpoint.trace_add("write",self.endpoint_changed)
+        self.refresh_windows()
+        self.root.after(300,self.apply_capture_protection)
+        self.toggle_character_default()
+        self.init_quick()
+        self.open_panel()
+
+    def init_quick(self):
+        q=tk.Toplevel(self.root);self.quick_popup=q;q.withdraw();q.title("暖汐 · 快捷聊天")
+        q.configure(bg=BG);q.resizable(False,False);q.attributes("-topmost",True)
+        q.protocol("WM_DELETE_WINDOW",self.close_quick)
+        frame=ttk.Frame(q,padding=10);frame.pack(fill="both",expand=True)
+        ttk.Label(frame,text="暖汐 · 快捷聊天",style="Heading.TLabel").pack(anchor="w")
+        self.quick_text=tk.StringVar()
+        self.quick_entry=ttk.Entry(frame,textvariable=self.quick_text,font=("Microsoft YaHei UI",12))
+        self.quick_entry.pack(fill="x",ipady=7,pady=(6,5));self.quick_entry.bind("<Return>",self.submit_quick)
+        self.quick_status=tk.StringVar(value="输入文字，Enter 发送 · Esc 取消")
+        row=ttk.Frame(frame);row.pack(fill="x")
+        ttk.Label(row,textvariable=self.quick_status,wraplength=355,style="Muted.TLabel").pack(side="left",fill="x",expand=True)
+        ttk.Button(row,text="发送",style="Accent.TButton",command=self.submit_quick).pack(side="right")
+        q.bind("<Escape>",lambda _:(self.close_quick(),"break")[1])
+    def toggle_quick(self):
+        if self.quick_open:self.close_quick();return
+        q=self.quick_popup
+        self.quick_previous=win.foreground_window()
+        self.quick_open=True;self.quick_status.set("Enter 发送 · Esc 取消 · 不发送到游戏聊天")
+        q.update_idletasks()
+        bounds=win.window_rect(self.quick_previous)
+        if not bounds:bounds=(0,0,self.root.winfo_screenwidth(),self.root.winfo_screenheight())
+        x1,y1,x2,y2=bounds;w=min(510,max(360,x2-x1-24));h=150
+        x=x1+max(0,(x2-x1-w)//2);y=y2-h-55
+        if y<y1:y=y1+20
+        q.geometry(f"{w}x{h}{x:+d}{y:+d}")
+        q.deiconify();q.lift();q.attributes("-topmost",True)
+        win.exclude_from_capture(q.winfo_id(),self.protect_capture.get())
+        self.quick_entry.focus_force()
+    def close_quick(self,clear=False):
+        if not self.quick_open:return
+        q=self.quick_popup;previous=self.quick_previous
+        restore=win.foreground_is(q.winfo_id())
+        self.quick_open=False;self.quick_previous=None;q.withdraw()
+        if clear:self.quick_text.set("")
+        if restore and previous:win.restore_foreground(previous)
+    def submit_quick(self,event=None):
+        text=self.quick_text.get().strip()
+        if not text:return "break"
+        if len(text)>1000:self.quick_status.set("最多输入 1000 字。");return "break"
+        if self.busy or self.mic:
+            self.quick_status.set("其他任务处理中，请稍后再发。输入已保留。");return "break"
+        try:
+            if not self.demo:self.snapshot_config()
+        except ValueError as e:self.quick_status.set(str(e));return "break"
+        if self.speaking:
+            self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
+        self.close_quick(clear=True)
+        self.ask(text)
+        return "break"
+    def init_local_asr(self,tab):
+        ttk.Label(tab,text="语音转文字 · 云端优先",style="Heading.TLabel").pack(anchor="w")
+        ttk.Radiobutton(tab,text="独立 Qwen3-ASR（不启动 ComfyUI）",variable=self.asr_backend,value="direct").pack(anchor="w",pady=4)
+        ttk.Radiobutton(tab,text="本地 ComfyUI / Qwen3-ASR（旧模式）",variable=self.asr_backend,value="local").pack(anchor="w",pady=3)
+        ttk.Button(tab,text="独立语音 / OmniVoice 自定义音色设置",style="Accent.TButton",command=self.open_voice_panel).pack(fill="x",pady=4)
+        ttk.Radiobutton(tab,text="云端 ASR（当前推荐；上传录音，可能收费）",variable=self.asr_backend,value="cloud").pack(anchor="w",pady=3)
+        for title,var in (("ComfyUI 本机地址",self.comfy_url),("Qwen3-ASR 模型目录",self.comfy_models),("API 工作流 JSON（可选）",self.comfy_workflow)):
+            ttk.Label(tab,text=title).pack(anchor="w",pady=(9,2))
+            row=ttk.Frame(tab);row.pack(fill="x")
+            ttk.Entry(row,textvariable=var).pack(side="left",fill="x",expand=True,ipady=3)
+            if var is self.comfy_models:
+                ttk.Button(row,text="选择",command=lambda:self.choose_voice_path(self.comfy_models,"folder")).pack(side="left",padx=(5,0))
+            if var is self.comfy_workflow:
+                ttk.Button(row,text="选择",command=self.choose_workflow).pack(side="left",padx=(5,0))
+        ttk.Label(tab,text="启动 ComfyUI 后先检测。自动模式仅支持 AILab Qwen3-ASR；其他兼容插件使用已测试的 API 工作流。自动优先选择已安装的 0.6B 模型，推理后要求卸载。",wraplength=500,style="Muted.TLabel").pack(anchor="w",pady=9)
+        ttk.Button(tab,text="检测本地服务 / 节点（不加载模型）",command=self.detect_asr,style="Accent.TButton").pack(fill="x",pady=4)
+        ttk.Button(tab,text="保存设置",command=self.save_settings).pack(fill="x",pady=4)
+        self.asr_status=tk.StringVar(value="本地识别失败不会自动上传到云端。")
+        ttk.Label(tab,textvariable=self.asr_status,wraplength=500,style="Muted.TLabel").pack(anchor="w",pady=6)
+        ttk.Label(tab,text="录音仅送到本机 ComfyUI；本地 WAV 会保留在 input/WhaleBuddy_ASR/recording.wav，下次覆盖。识别文字仍发送给聊天模型。与其他 ComfyUI 任务共用资源。",wraplength=500,style="Muted.TLabel").pack(anchor="w",pady=4)
+    def choose_workflow(self):
+        path=filedialog.askopenfilename(parent=self.panel,title="选择已运行成功的 ComfyUI API 工作流",filetypes=[("JSON","*.json")])
+        if path:self.comfy_workflow.set(path)
+    def snapshot_asr(self):
+        if self.asr_backend.get()=="cloud":return None
+        if self.asr_backend.get()=="direct":return DirectASR(self.local_runtime,self.snapshot_voice_config())
+        return ComfyASR(self.comfy_url.get(),self.comfy_models.get(),self.comfy_workflow.get().strip())
+    def detect_asr(self):
+        if self.asr_backend.get()=="direct":self.open_voice_panel();self.probe_voice();return
+        try: local=ComfyASR(self.comfy_url.get(),self.comfy_models.get(),self.comfy_workflow.get().strip())
+        except ValueError as e:self.asr_status.set(str(e));return
+        self.asr_status.set("正在检测本机 ComfyUI…")
+        def work():
+            try:result=local.detect()
+            except Exception as e:result=str(e)
+            self.events.put(("asr_detect",result))
+        threading.Thread(target=work,daemon=True).start()
+    def snapshot_voice_config(self):
+        try:steps=int(self.voice_steps.get());speed=float(self.voice_speed.get());idle=int(self.voice_idle.get())
+        except ValueError:raise ValueError("生成步数、语速、空闲秒数必须为数字。")
+        return VoiceConfig(self.local_python.get().strip(),self.direct_asr_model.get().strip(),
+            self.direct_tts_model.get().strip(),self.reference.get().strip(),self.ref_text.get().strip(),
+            self.local_device.get(),steps,speed,idle).checked()
+    def open_voice_panel(self):
+        if self.voice_panel is not None:
+            self.voice_panel.deiconify();self.voice_panel.lift();win.exclude_from_capture(self.voice_panel.winfo_id(),self.protect_capture.get());return
+        q=tk.Toplevel(self.panel);self.voice_panel=q
+        q.title("独立语音 · Qwen3-ASR / OmniVoice");q.geometry("665x690");q.configure(bg=BG)
+        q.protocol("WM_DELETE_WINDOW",q.withdraw)
+        form=ttk.Frame(q,padding=12);form.pack(fill="both",expand=True)
+        ttk.Label(form,text="本地语音 · 不启动 ComfyUI",style="Heading.TLabel").pack(anchor="w")
+        for label,var,kind in (("整合包实际使用的 python.exe",self.local_python,"python"),
+                ("Qwen3-ASR 模型目录",self.direct_asr_model,"folder"),
+                ("OmniVoice-bf16 模型目录",self.direct_tts_model,"folder"),
+                ("参考音频（WAV / MP3，需有权使用）",self.reference,"audio")):
+            ttk.Label(form,text=label).pack(anchor="w",pady=(7,1))
+            row=ttk.Frame(form);row.pack(fill="x")
+            ttk.Entry(row,textvariable=var).pack(side="left",fill="x",expand=True,ipady=3)
+            ttk.Button(row,text="选择",command=lambda v=var,k=kind:self.choose_voice_path(v,k)).pack(side="right",padx=4)
+            if kind=="python":ttk.Button(row,text="从整合包目录查找",command=self.find_runtime).pack(side="right",padx=3)
+        ttk.Label(form,text="参考音频实际说出的文字（不要填生成目标文字）").pack(anchor="w",pady=(7,1))
+        ttk.Entry(form,textvariable=self.ref_text).pack(fill="x",ipady=3)
+        row=ttk.Frame(form);row.pack(fill="x",pady=8)
+        ttk.Label(row,text="设备：").pack(side="left")
+        ttk.Combobox(row,state="readonly",values=("auto","cpu","gpu"),textvariable=self.local_device,width=7).pack(side="left")
+        ttk.Label(row,text="TTS 步数：").pack(side="left",padx=(8,0))
+        ttk.Entry(row,textvariable=self.voice_steps,width=5).pack(side="left")
+        ttk.Label(row,text="语速：").pack(side="left",padx=(8,0))
+        ttk.Entry(row,textvariable=self.voice_speed,width=5).pack(side="left")
+        ttk.Label(row,text="空闲退出秒数：").pack(side="left",padx=(8,0))
+        ttk.Entry(row,textvariable=self.voice_idle,width=5).pack(side="left")
+        row=ttk.Frame(form);row.pack(fill="x",pady=2)
+        ttk.Radiobutton(row,text="朗读：OmniVoice 克隆",value="omni",variable=self.tts_backend).pack(side="left")
+        ttk.Radiobutton(row,text="系统朗读",value="system",variable=self.tts_backend).pack(side="left",padx=8)
+        ttk.Label(form,text="先检测环境，再试听。ASR 可继续走云端；独立模型空闲后退出（0＝立即释放），不自动下载。GPU 不兼容时可选 CPU；CPU 可能较慢。",wraplength=620,style="Muted.TLabel").pack(anchor="w",pady=5)
+        row=ttk.Frame(form);row.pack(fill="x")
+        ttk.Button(row,text="检测 Python / 模型",command=self.probe_voice,style="Accent.TButton").pack(side="left",fill="x",expand=True)
+        ttk.Button(row,text="试听克隆音色",command=self.preview_voice).pack(side="left",padx=4)
+        ttk.Button(row,text="保存",command=self.save_settings).pack(side="left")
+        self.direct_status=tk.StringVar(value="请选择模型与 Python 路径，不会修改现有整合包。")
+        ttk.Label(form,textvariable=self.direct_status,wraplength=620,style="Muted.TLabel").pack(anchor="w",pady=7)
+        ttk.Button(form,text="复制检测结果",command=self.copy_voice_result).pack(anchor="w")
+        q.after(150,lambda:win.exclude_from_capture(q.winfo_id(),self.protect_capture.get()))
+    def choose_voice_path(self,var,kind):
+        if kind=="folder":value=filedialog.askdirectory(parent=self.voice_panel)
+        else:
+            types=[("Python","python.exe")] if kind=="python" else [("音频","*.wav *.mp3 *.flac *.ogg"),("所有文件","*.*")]
+            value=filedialog.askopenfilename(parent=self.voice_panel,filetypes=types)
+        if value:
+            var.set(value)
+            if var in (self.local_python,self.comfy_models):self.suggest_voice_models()
+    def suggest_voice_models(self):
+        asr,tts=find_models(self.local_python.get(),self.comfy_models.get())
+        if not self.direct_asr_model.get():self.direct_asr_model.set(self.comfy_models.get() or asr)
+        if not self.direct_tts_model.get():self.direct_tts_model.set(tts)
+        if not self.comfy_models.get():self.comfy_models.set(asr)
+    def find_runtime(self):
+        path=filedialog.askdirectory(parent=self.voice_panel,title="选择 ComfyUI 整合包根目录")
+        if not path:return
+        result=find_python(path)
+        if result:
+            self.local_python.set(result);self.suggest_voice_models()
+            self.direct_status.set("已找到 Python，请核对模型目录后检测环境。")
+        else:self.direct_status.set("未找到常见内置 Python，请手动选择 python.exe。")
+    def copy_voice_result(self):
+        self.root.clipboard_clear();self.root.clipboard_append(self.direct_status.get())
+    def probe_voice(self):
+        try:
+            cfg=self.snapshot_voice_config()
+        except ValueError as e:self.direct_status.set(str(e));return
+        if self.busy or self.speaking:self.direct_status.set("等待当前语音/对话结束后再检测。");return
+        self.direct_status.set("正在检测 Python、模型路径和 GPU…")
+        def work():
+            try:
+                r=self.local_runtime.probe(cfg)
+                text=f"Python: {r['python']}\nPyTorch: {r['torch']} | GPU: {r['gpu']} | HIP: {r['hip']}\n"
+                text+="依赖："+", ".join(k+(" OK" if v is True else " 缺失" if v is False else " "+str(v)) for k,v in r["modules"].items())
+                text+="\n"+"\n".join(k+": "+v for k,v in r["models"].items())
+            except Exception as e:text=str(e)
+            self.events.put(("voice_probe",text))
+        threading.Thread(target=work,daemon=True).start()
+    def preview_voice(self):
+        if self.busy or self.speaking or self.mic:self.direct_status.set("请先等待当前任务结束。");return
+        try:cfg=self.snapshot_voice_config()
+        except ValueError as e:self.direct_status.set(str(e));return
+        self.direct_status.set("正在生成试听音频（可能需要加载模型）…")
+        self.start_speech("大家好呀，我是暖汐，今天也陪你一起玩游戏！",force_local=cfg,preview=True)
+    def init_live(self,live):
+        ttk.Label(live,text="B站 · Q版陪玩直播",style="Heading.TLabel").pack(anchor="w")
+        self.character_var=tk.BooleanVar(value=True)
+        ttk.Label(live,text="窗口源选「暖汐 · 桌宠」和 Windows 图形捕获，自动模式可能出现紫底。",wraplength=520).pack(anchor="w",pady=4)
+        ttk.Label(live,text="原创电竞椅互动六组透明动画。公开再分发请遵守素材许可；参见 assets/ATTRIBUTION.txt。",wraplength=505,style="Muted.TLabel").pack(anchor="w")
+        ttk.Checkbutton(live,text="允许 OBS 窗口采集可拖动桌宠（含回复气泡）",variable=self.obs_pet_capture,command=self.toggle_obs_capture_main).pack(anchor="w",pady=3)
+        ttk.Checkbutton(live,text="窗口黑屏/不透明时：紫色抠像兼容背景（OBS 用颜色键）",variable=self.obs_capture_compat,command=self.toggle_obs_capture).pack(anchor="w",pady=2)
+        line=ttk.Frame(live);line.pack(fill="x",pady=5)
+        ttk.Button(line,text="打开本地 OBS 舞台",style="Accent.TButton",command=self.open_stage).pack(side="left",fill="x",expand=True)
+        ttk.Button(line,text="复制网址",command=self.copy_stage).pack(side="left",padx=4)
+        ttk.Button(line,text="关闭舞台",command=self.close_stage).pack(side="left")
+        self.share_game=tk.BooleanVar(value=False)
+        ttk.Checkbutton(live,text="允许游戏自动评论显示在直播舞台（不含截图）",variable=self.share_game).pack(anchor="w")
+        self.live_caption=tk.StringVar(value="观众：暖汐，今天玩什么呀？")
+        ttk.Entry(live,textvariable=self.live_caption).pack(fill="x",pady=(7,3))
+        ttk.Button(live,text="本地模拟弹幕（不连B站）",command=self.simulate_danmaku).pack(fill="x")
+        ttk.Label(live,text="正式弹幕：B站直播开放平台开发者凭据（仅本次运行；不使用Cookie）",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(9,4))
+        self.bili_vars=[tk.StringVar() for _ in range(4)]
+        for name,var,secret in zip(("项目 App ID","AccessKey ID","AccessKey Secret","主播身份码"),self.bili_vars,(False,True,True,True)):
+            line=ttk.Frame(live);line.pack(fill="x",pady=2)
+            ttk.Label(line,text=name,width=18).pack(side="left")
+            ttk.Entry(line,textvariable=var,show="●" if secret else "").pack(side="left",fill="x",expand=True)
+        line=ttk.Frame(live);line.pack(fill="x",pady=5)
+        ttk.Button(line,text="连接授权直播间",command=self.connect_bili).pack(side="left",fill="x",expand=True)
+        ttk.Button(line,text="停止弹幕 / 清空字幕",command=self.stop_live).pack(side="left",padx=3)
+        self.live_status=tk.StringVar(value="未连接；不会开播，不向B站发送消息。")
+        ttk.Label(live,textvariable=self.live_status,wraplength=510,style="Muted.TLabel").pack(anchor="w",pady=(4,2))
+        ttk.Label(live,text="每12秒最多一条回复，60次/会话；舞台运行时私聊默认不朗读、不上字幕；可在对话页单独开启。OBS 浏览器源 640×480，声音由 Windows 系统输出。",wraplength=505,style="Muted.TLabel").pack(anchor="w")
+    def toggle_character_default(self):
+        self.character_var.set(True);self.toggle_character()
+    def toggle_character(self):
+        if self.character_var.get():
+            if not self.actor_frames:
+                try:
+                    for name in ("idle","think","talk","happy","surprise","sleep"):
+                        with Image.open(Path(__file__).parent/"assets"/"desktop"/(name+".png")) as im:
+                            frames=[];ends=[];end=0
+                            for f in ImageSequence.Iterator(im):
+                                frames.append(ImageTk.PhotoImage(desktop_frame(f, color_key=win.WINDOWS)))
+                                end+=max(0.016,float(f.info.get("duration",83))/1000);ends.append(end)
+                            self.actor_frames[name]=frames;self.actor_timing[name]=ends
+                except Exception:
+                    self.actor_frames.clear();self.character_var.set(True);self.q_character=True;self.live_status.set("动作素材读取失败，已使用静态暖汐。");return
+            self.q_character=True
+        else:self.q_character=False
+        self.stage_update("idle")
+    def preview_action(self):
+        if self.busy or self.speaking or self.mic:
+            self.status.set("请先结束对话，再播放动作。");return
+        mapping={"待机":"idle","聊天":"talk","庆祝":"happy","受惊":"surprise","思考":"think","打瞌睡":"sleep"}
+        mode=mapping.get(self.action_label.get(),"idle")
+        self.action_mode=mode;self.action_until=time.monotonic()+6;self.actor_mode=""
+        self.stage_update(mode,seconds=6)
+        self.status.set("正在播放动作："+self.action_label.get())
+    def stage_update(self,mode="idle",caption="",speaker="",seconds=12):
+        self.private_stage_active=False
+        self.stage.set(mode,caption,speaker,seconds,character=self.q_character)
+    def private_share_changed(self):
+        if not self.share_private.get() and self.private_stage_active:
+            self.stage_update("idle")
+        elif self.share_private.get():
+            self.status.set("已启用 OBS 私聊回复展示（仅 AI 回复）；公开直播时观众可能看到。")
+    def private_stage(self,mode,caption=""):
+        if self.share_private.get() and self.stage.server is not None:
+            self.stage_update(mode,caption,"",seconds=15 if caption else 60)
+            self.private_stage_active=True
+    def suspend_private_output(self):
+        # When changing from private to a shared surface, clear an existing private
+        # bubble/voice and prevent in-flight private replies from being delivered.
+        if not self.bubble_public:
+            self.bubble="";self.bubble_until=0
+            if self.speaking and not self.public_speaking:
+                self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
+    def ensure_stage(self):
+        self.suspend_private_output()
+        try:
+            if self.stage.server is None:self.stage_update("idle")
+            return self.stage.start()
+        except OSError:
+            self.live_status.set("本地端口8765被占用；请关闭其他使用它的程序。");return None
+    def open_stage(self):
+        url=self.ensure_stage()
+        if url:
+            self.stage_update("idle");webbrowser.open(url);self.live_status.set("本地舞台已启动："+url)
+    def copy_stage(self):
+        url=self.ensure_stage()
+        if url:self.root.clipboard_clear();self.root.clipboard_append(url);self.live_status.set("已复制："+url)
+    def close_stage(self):
+        self.stop_live();self.stage.close();self.live_status.set("已关闭本地舞台，私聊语音恢复到原设置。")
+    def enqueue_public(self,item):
+        if self.public.add(item):self.live_status.set("待回复弹幕："+str(len(self.public.pending))+" 条 / 已使用 "+str(self.public.count)+"/60")
+    def simulate_danmaku(self):
+        if not self.ensure_stage():return
+        if not self.live_active:
+            self.live_active=True;self.public.reset()
+        raw=self.live_caption.get();name,sep,msg=raw.partition("：")
+        self.enqueue_public(Danmaku.make(name if sep else "测试观众",msg if sep else raw))
+    def connect_bili(self):
+        if self.bili and self.bili.thread and self.bili.thread.is_alive():
+            self.live_status.set("有连接正在运行或正在关闭，请稍候。");return
+        if self.demo:self.live_status.set("请先关闭离线体验，再连接B站。");return
+        try:cfg=self.snapshot_config()
+        except ValueError as e:self.live_status.set(str(e));return
+        if not self.ensure_stage():return
+        if not messagebox.askyesno("B站弹幕连接","仅使用官方授权接口接收弹幕；弹幕昵称与文字会发送到已配置的AI接口，回复可能通过OBS公开播出。请真人值守。不会自动开播、自动发弹幕或上传私聊。继续？",parent=self.panel):return
+        self.stop_live(); self.live_epoch+=1;epoch=self.live_epoch
+        try:
+            self.bili=BiliClient(*(v.get() for v in self.bili_vars),on_message=lambda d:self.events.put(("danmaku",(epoch,d))),on_status=lambda s:self.events.put(("bili_status",(epoch,s))))
+            # Keep only the thread's memory copy; no credentials are saved.
+            for var in self.bili_vars:var.set("")
+            self.live_active=True;self.public.reset();self.live_status.set("正在连接B站官方开放平台…")
+            self.bili.start()
+        except (ValueError,TypeError):self.live_status.set("请填写合法的官方项目ID与三个凭据。")
+    def stop_live(self):
+        self.live_epoch+=1;self.live_active=False;self.public.reset();self.share_game.set(False)
+        if self.bubble_public:
+            self.bubble="";self.bubble_until=0;self.bubble_public=False
+        if self.bili:self.bili.stop()
+        self.stage_update("idle");self.public_speaking=False
+        if self.speaking:self.stop_audio()
+        if self.live_status:self.live_status.set("已停止接收/生成公开回复，舞台字幕已清空。已发API请求无法撤回。")
+    def live_tick(self):
+        if not self.live_active or self.busy or self.mic or self.speaking or self.quick_open:return
+        if not self.demo:
+            try: cfg=self.snapshot_config()
+            except ValueError as e:self.live_status.set(str(e));return
+        item=self.public.pop()
+        if item is None:return
+        epoch=self.live_epoch
+        self.stage_update("think",seconds=45)
+        self.live_status.set("正在回复观众弹幕…")
+        if self.demo:
+            self.stage_update("talk","（离线彩排）欢迎来看我陪玩，给你比个心！",item.name,seconds=10)
+            self.show_reply("（离线彩排）欢迎来看我陪玩，给你比个心！",public=True);return
+        jid=self.begin_job("public",60);self.public_pending=True
+        def worker():
+            try:
+                reply=Api(cfg).chat([],json.dumps({"观众昵称":item.name,"弹幕":item.message},ensure_ascii=False),public=True)
+                self.job_event(jid,"public_reply",(epoch,item,reply,None))
+            except Exception as e:self.job_event(jid,"public_reply",(epoch,item,"",str(e)[:160]))
+        threading.Thread(target=worker,daemon=True).start()
+
+    @staticmethod
+    def env_key(endpoint):
+        from urllib.parse import urlsplit
+        try: hostname=urlsplit(endpoint.strip()).hostname
+        except ValueError:return ""
+        if hostname=="api.deepseek.com":return os.environ.get("DEEPSEEK_API_KEY","")
+        if hostname=="api.openai.com":return os.environ.get("OPENAI_API_KEY","")
+        return ""
+    def endpoint_changed(self,*_):
+        if self.endpoint.get().strip()==self.previous_endpoint.strip():return
+        if self.busy or self.mic or self.speaking:
+            self.endpoint.set(self.previous_endpoint)
+            self.status.set("请先结束本次对话再切换接口。")
+            return
+        self.previous_endpoint=self.endpoint.get()
+        # Never send old provider credentials or transcript context to a new provider.
+        self.key.set("");self.history.clear()
+        self.stop_watch();self.stop_live()
+        self.status.set("接口已切换：输入该服务的 Key，或点击“读取”。")
+    def set_preset(self,endpoint,model,stt,oa):
+        if self.busy or self.mic or self.speaking:
+            self.status.set("请先结束本次对话再切换接口。");return
+        self.stop_watch();self.stop_live()
+        if self.endpoint.get().strip()!=endpoint:
+            self.endpoint.set(endpoint)
+            self.key.set(secret_store.load_key(endpoint) or self.env_key(endpoint))
+        self.model.set(model);self.stt_model.set(stt);self.openai_style.set(oa)
+        self.status.set("配置已填好。可记住 Key 或保存非敏感设置。")
+    def remember_key(self):
+        try:
+            c=self.snapshot_config()
+            secret_store.save_key(c.endpoint,c.api_key)
+            if self.save_settings():
+                self.status.set("已加密记住当前接口的 Key；重启自动读取。")
+            else:
+                self.status.set("Key 已加密，但接口设置未保存。下次请选择对应接口后读取。")
+        except (OSError,ValueError):
+            self.status.set("未能记住 Key；请检查接口、Key 和 Windows 加密存储。")
+    def restore_key(self):
+        key=secret_store.load_key(self.endpoint.get())
+        if key:
+            self.key.set(key);self.status.set("已读取当前接口的加密 Key。")
+        else:
+            self.status.set("当前接口没有可读取的已记住 Key。")
+    def forget_key(self):
+        try:
+            secret_store.forget_key(self.endpoint.get())
+            self.status.set("已清除当前接口的记住 Key；本次仍可使用（环境变量不受影响）。")
+        except (OSError,ValueError):
+            self.status.set("无法清除已记住 Key；请检查 Windows 存储权限。")
+    def deepseek_preset(self):
+        self.set_preset("https://api.deepseek.com","deepseek-flash","DeepSeek ASR（自动）",False)
+    def openai_preset(self):
+        self.set_preset("https://api.openai.com/v1","gpt-5.4-mini","gpt-transcribe",True)
+    def interval_value(self):
+        try: return max(15,min(300,int(self.interval.get())))
+        except ValueError:return 30
+    def snapshot_config(self):
+        return Config(self.endpoint.get().strip(),self.key.get().strip(),self.model.get().strip(),self.stt_model.get().strip(),self.openai_style.get()).checked()
+    def toggle_demo(self):
+        self.stop_watch();self.stop_live();self.demo=not self.demo
+        self.status.set("离线模拟已开启（不联网、不识别图像）" if self.demo else "离线模拟已关闭")
+    def pet_down(self,e):
+        self.drag_origin=(e.x_root,e.y_root,self.root.winfo_x(),self.root.winfo_y())
+    def pet_drag(self,e):
+        if self.drag_origin:
+            x,y,a,b=self.drag_origin
+            self.root.geometry(f"+{max(0,a+e.x_root-x)}+{max(0,b+e.y_root-y)}")
+    def pet_up(self,e):
+        if self.drag_origin:
+            x,y,_,_=self.drag_origin
+            if abs(x-e.x_root)+abs(y-e.y_root)<7:
+                if self.panel.state()=="withdrawn": self.open_panel()
+                else:self.panel.withdraw()
+        self.drag_origin=None
+    def apply_capture_protection(self):
+        enabled=self.protect_capture.get()
+        a=win.exclude_from_capture(self.root.winfo_id(),enabled and not self.obs_pet_capture.get())
+        b=win.exclude_from_capture(self.panel.winfo_id(),enabled)
+        c=win.exclude_from_capture(self.quick_popup.winfo_id(),enabled) if self.quick_open else True
+        d=win.exclude_from_capture(self.voice_panel.winfo_id(),enabled) if self.voice_panel is not None else True
+        return a and b and c and d
+    def toggle_capture_protection(self):
+        if not self.protect_capture.get():
+            self.suspend_private_output()
+            self.stop_watch()
+            if self.job_kind=="capture":
+                self.job_id+=1;self.finish_job()
+        ok=self.apply_capture_protection()
+        if not ok and win.WINDOWS:
+            self.status.set("Windows 未确认切换截图保护。请检查系统版本。");return
+        self.status.set(("控制台保护已开启；桌宠仍允许 OBS 采集。" if self.obs_pet_capture.get() else "防截图保护已开启。") if self.protect_capture.get() else "防截图保护已关闭，可截图；陪看已暂停。截图前请遮住 API Key。")
+    def toggle_obs_capture_main(self):
+        if not self.obs_pet_capture.get():self.obs_capture_compat.set(False)
+        self.toggle_obs_capture()
+    def toggle_obs_capture(self):
+        if self.obs_capture_compat.get():self.obs_pet_capture.set(True)
+        enabled=self.obs_pet_capture.get()
+        if enabled:
+            self.suspend_private_output();self.protect_capture.set(True)
+        if win.WINDOWS:
+            try:
+                self.root.attributes("-transparentcolor","" if enabled and self.obs_capture_compat.get() else TRANS)
+                self.root.update_idletasks()
+                self.obs_original_style=win.mark_capture_window(self.root.winfo_id(),enabled,self.obs_original_style)
+            except tk.TclError:
+                self.status.set("Windows 未能切换桌宠背景；请尝试浏览器舞台。");return
+            ok=self.apply_capture_protection()
+            if not ok:
+                self.status.set("Windows 未确认截图保护状态；请先验证 OBS 预览。");return
+        self.status.set("OBS 请选择 Windows 图形捕获。控制台保持防截图，桌宠气泡可能公开。" if enabled else "已恢复桌宠截图保护。")
+        if enabled and self.obs_capture_compat.get():
+            self.status.set("兼容背景 #FF00FF；在 OBS 窗口源添加颜色键滤镜。")
+    def copy_status(self):
+        self.root.clipboard_clear();self.root.clipboard_append(self.status.get())
+    def open_panel(self):
+        self.panel.deiconify();self.panel.lift();win.exclude_from_capture(self.panel.winfo_id(),self.protect_capture.get())
+    def draw_pet(self):
+        if self.closed:return
+        self.frame+=1; c=self.cv; c.delete("art")
+        if self.q_character and self.actor_frames:
+            mode="talk" if self.speaking else "think" if self.busy else self.action_mode if time.monotonic()<self.action_until else "idle"
+            if mode!=self.actor_mode:
+                self.actor_mode=mode;self.action_frame_start=time.monotonic()
+            frames=self.actor_frames.get(mode) or self.actor_frames["idle"]
+            from bisect import bisect_right
+            ends=self.actor_timing.get(mode) or self.actor_timing["idle"]
+            idx=bisect_right(ends,(time.monotonic()-self.action_frame_start)%ends[-1])
+            c.create_image(135,133,image=frames[idx],tags="art")
+            if self.bubble:
+                c.create_rectangle(13,5,257,58,fill=BG,outline="#5F9CB5",width=2,tags="art")
+                c.create_text(135,30,text=self.bubble[:58],width=226,fill=INK,font=("Microsoft YaHei UI",10),tags="art")
+            self.root.after(55,self.draw_pet);return
+        # Always use the approved character even if animation decoding fails.
+        try:
+            if not getattr(self,"fallback_photo",None):
+                with Image.open(Path(__file__).parent/"assets"/"idle-static.png") as im:
+                    self.fallback_photo=ImageTk.PhotoImage(desktop_frame(im,color_key=win.WINDOWS))
+            c.create_image(135,133,image=self.fallback_photo,tags="art")
+        except Exception:
+            c.create_text(135,130,text="暖汐 · 素材缺失",fill=INK,tags="art")
+        self.root.after(100,self.draw_pet)
+    def bubble_say(self,text,public=False):
+        self.bubble=text;self.bubble_public=public;self.bubble_until=time.monotonic()+16
+    def add_log(self,who,text,tag):
+        self.logbox.configure(state="normal")
+        self.logbox.insert("end",who+"  "+time.strftime("%H:%M")+"\n",tag)
+        self.logbox.insert("end",text+"\n\n")
+        self.logbox.configure(state="disabled");self.logbox.see("end")
+    def clear_chat(self):
+        if self.busy: return
+        self.history.clear()
+        self.logbox.configure(state="normal");self.logbox.delete("1.0","end");self.logbox.configure(state="disabled")
+    def refresh_windows(self):
+        old=self.target
+        self.targets=win.window_list()
+        self.combo["values"]=[f"{t.title}  [PID {t.pid}]" for t in self.targets]
+        if old in self.targets: self.combo.current(self.targets.index(old))
+        else:
+            self.target=None;self.targetlabel.set("")
+            if self.watching:self.stop_watch()
+    def target_changed(self,_=None):
+        self.stop_watch(); i=self.combo.current()
+        self.target=self.targets[i] if 0<=i<len(self.targets) else None
+    def consent(self):
+        if not self.protect_capture.get():self.status.set("请先恢复防截图保护，再开启游戏陪看。");return False
+        if not self.target: self.status.set("请先选择游戏窗口。");return False
+        if self.demo:self.status.set("离线体验不会获取或分析游戏画面。");return False
+        try: c=self.snapshot_config()
+        except ValueError as e:self.status.set(str(e));return False
+        if not messagebox.askyesno("开启画面权限",f"仅在以下窗口处于前台时，截取其可见客户区并发往：\n{self.target.title}\n{c.endpoint}\n\n图像仅驻留内存，不保存本地。接口方仍可能保留请求并计费。确认开启？",parent=self.panel): return None
+        return c
+    def toggle_watch(self):
+        if self.watching:self.stop_watch();return
+        approved=self.consent()
+        if not approved:return
+        self.approved_capture=approved
+        self.watching=True;self.watch_epoch+=1;self.watch_count=0;self.last_thumb=None;self.last_scan=0
+        self.watchlabel.set("暂停自动陪看");self.status.set("已启用；切回已选游戏才开始观察。");self.panel.withdraw()
+    def stop_watch(self):
+        self.watching=False;self.approved_capture=None;self.watch_epoch+=1;self.watchlabel.set("开启自动陪看")
+        if self.after_once is not None:
+            self.root.after_cancel(self.after_once);self.after_once=None
+        self.status.set("已停止画面采集；已提交的网络请求无法撤回。")
+    def once(self):
+        if self.busy or self.mic or self.speaking:return
+        approved=self.consent()
+        if not approved:return
+        self.stop_watch();self.approved_capture=approved;self.status.set("3 秒后尝试截图；请立即切回游戏。"); self.panel.withdraw()
+        self.after_once=self.root.after(3000,self.capture_once)
+    def capture_once(self):
+        self.after_once=None
+        if self.busy or self.mic:return
+        self.begin_capture(False)
+    def begin_job(self,kind,seconds):
+        self.job_id+=1;self.job_kind=kind;self.job_deadline=time.monotonic()+seconds;self.busy=True
+        return self.job_id
+    def job_event(self,jid,kind,payload):
+        self.events.put(("job",(jid,kind,payload)))
+    def finish_job(self):
+        self.busy=False;self.job_kind="";self.job_deadline=0
+    def cancel_current(self,detail="已取消等待、暂停陪看和公开弹幕回复。可重新打字或说话；已发送请求可能仍在处理。"):
+        old_kind=self.job_kind
+        self.local_runtime.close()
+        self.job_id+=1;self.finish_job();self.public_pending=False
+        if old_kind=="public":self.stage_update("idle")
+        if self.mic:
+            self.recorder.cancel();self.mic=False;self.miclabel.set("🎙 开始说话")
+        if self.speaking:
+            self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
+        # Suspend background tasks so they cannot immediately prevent a manual retry.
+        self.stop_watch();self.stop_live()
+        self.bubble="";self.bubble_until=0;self.action_until=0
+        self.status.set(detail);self.add_log("系统",detail,"notice")
+    def test_chat(self):
+        if self.busy or self.mic:
+            self.status.set("有任务正在等待。请先点“取消等待”。");return
+        if self.demo:
+            self.status.set("当前是离线模拟，请先关闭离线体验。");return
+        self.ask("你好，请用一句话回复我，确认聊天接口正常。")
+    def tick(self):
+        if self.closed:return
+        now=time.monotonic()
+        if self.busy and self.job_deadline and now>=self.job_deadline:
+            self.cancel_current("本次请求等待超时，已恢复可输入状态；请重试或检查接口。")
+        if self.bubble_until and now>self.bubble_until:self.bubble="";self.bubble_until=0
+        self.statusline.set(("画面 ON "+str(self.watch_count)+"/60" if self.watching else "画面 OFF")+"   |   "+("录音 ON" if self.mic else "麦克风 OFF")+("   |   离线模拟" if self.demo else ""))
+        if self.mic and now-self.recorder.started>=30:self.toggle_mic()
+        if self.watching and not self.busy and not self.mic and not self.speaking and not self.quick_open and now-self.last_scan>=self.interval_value():
+            self.last_scan=now
+            if self.watch_count>=60:self.stop_watch();self.status.set("已达每次陪看 60 次请求上限。")
+            elif win.is_target_foreground(self.target):self.begin_capture(True)
+            else:self.status.set("已暂停：选中游戏不在前台。")
+        self.live_tick()
+        self.root.after(500,self.tick)
+
+    def begin_capture(self,auto):
+        if self.busy or self.mic or self.speaking or self.quick_open:return
+        try:c=self.snapshot_config()
+        except ValueError as e:self.stop_watch();self.status.set(str(e));return
+        if c!=self.approved_capture:
+            self.stop_watch();self.status.set("接口或凭据已改变，请重新确认陪看。");return
+        target=self.target; old=self.last_thumb; epoch=self.watch_epoch
+        publish=bool(auto and self.share_game.get() and self.stage.server); public_epoch=self.live_epoch
+        history=[] if publish or not self.memory_private() else self.history[-10:]
+        jid=self.begin_job("capture",60); self.status.set("检查游戏画面…")
+        def work():
+            try:
+                result=win.capture(target)
+                if not result: self.job_event(jid,"capture_skip",(epoch,"未捕获：请切回游戏，或使用无边框窗口。"));return
+                jpeg,thumb=result
+                if auto and not changed(old,thumb):
+                    self.job_event(jid,"capture_skip",(epoch,"画面变化不大，未发送。"));return
+                # Stop before network submission if the user disabled the feature.
+                if self.closed or jid!=self.job_id or epoch!=self.watch_epoch or not win.is_target_foreground(target):
+                    self.job_event(jid,"capture_skip",(epoch,"已取消发送。"));return
+                prompt=("这是当前游戏的一张截图。只在画面有明确有意思或值得提醒的内容时说一句，否则输出 SILENCE。" if auto else "请用一句话描述这张游戏截图中最值得注意的内容，像陪玩的伙伴一样。")
+                self.job_event(jid,"capture_sent",(epoch,thumb,auto))
+                reply=Api(c).chat(history,prompt,jpeg=jpeg,proactive=auto,public=publish)
+                self.job_event(jid,"got_reply",(reply,epoch,True,None,publish,public_epoch))
+            except Exception as e:self.job_event(jid,"failed",(str(e),epoch))
+        threading.Thread(target=work,daemon=True).start()
+    def send_text(self):
+        text=self.text.get().strip()
+        if not text:return
+        if self.busy or self.mic:
+            self.status.set("正在处理其他任务；输入已保留。可点“取消等待”后重发。");return
+        if self.speaking:
+            self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
+        try:
+            if not self.demo:self.snapshot_config()
+        except ValueError as e:
+            self.status.set(str(e));self.nb.select(2);return
+        self.text.delete(0,"end")
+        self.ask(text)
+    def memory_private(self):
+        # Never send recalled private data to the model for output that might be shared.
+        if getattr(self,"live_active",False):return False
+        if getattr(getattr(self,"stage",None),"server",None) is not None:return False
+        for flag in ("share_private","obs_pet_capture"):
+            var=getattr(self,flag,None)
+            if var is not None and var.get() is True:return False
+        protect=getattr(self,"protect_capture",None)
+        if protect is not None and protect.get() is False:return False
+        return True
+    def memory_args(self,text,allowed=True):
+        memory=getattr(self,"memory",None)
+        if not allowed or memory is None:return {}
+        context=memory.context(text)
+        return {"memory":context} if context else {}
+    def learn_private(self,text):
+        memory=getattr(self,"memory",None)
+        if memory is not None and self.memory_private() and memory.learn(text):
+            panel=getattr(self,"memory_panel",None)
+            if panel:panel.refresh()
+    def ask(self,text):
+        if self.busy:return
+        if self.demo:
+            self.learn_private(text);self.add_log("你",text,"you");self.show_reply("（离线模拟）好呀！让我陪你玩一会儿～")
+            return
+        try:c=self.snapshot_config()
+        except ValueError as e:self.status.set(str(e));self.nb.select(2);return
+        self.add_log("你",text,"you"); jid=self.begin_job("chat",60);self.status.set("正在请求聊天模型…");self.private_stage("think")
+        private=self.memory_private();self.private_job_id=jid if private else None;self.learn_private(text)
+        history=self.history[-10:] if private else []
+        memargs=self.memory_args(text,private)
+        # When the user presses the hotkey in a watched game, they may ask about it. Text
+        # typing in the panel is never screenshot automatically; use "看一眼" to ask visually.
+        def work():
+            try:self.job_event(jid,"got_reply",(Api(c).chat(history,text,**memargs),None,False,text))
+            except Exception as e:self.job_event(jid,"failed",(str(e),None))
+        threading.Thread(target=work,daemon=True).start()
+    def toggle_mic(self):
+        if self.quick_open and not self.mic:
+            self.quick_status.set("请先发送或关闭快捷聊天框，再开始录音。");return
+        if self.mic:
+            self.mic=False;self.miclabel.set("🎙 开始说话")
+            try: wav=self.recorder.stop()
+            except Exception as e:self.status.set("录音设备错误，请检查麦克风。");return
+            if not wav:self.status.set("录音太短，未发送。");return
+            if self.demo:self.status.set("离线模式不会上传语音。");return
+            try:
+                c=self.snapshot_config()
+                local=self.snapshot_asr()
+            except ValueError as e:self.status.set(str(e));return
+            jid=self.begin_job("asr",210 if local else 105);self.status.set("本地 Qwen3-ASR 识别中…" if local else "正在云端识别语音…")
+            target=self.target; epoch=self.watch_epoch; watch=self.watching and c==self.approved_capture; private=self.memory_private(); self.private_job_id=jid if private else None; history=self.history[-10:] if private else []
+            def work():
+                try:
+                    api=Api(c); text=local.transcribe(wav) if local else api.transcribe(wav)
+                    if self.closed or jid!=self.job_id:return
+                    if not text:self.job_event(jid,"failed",("没听清，试试再说一次。",None));return
+                    self.job_event(jid,"recognized",text)
+                    jpeg=None
+                    if watch and not self.closed and epoch==self.watch_epoch and win.is_target_foreground(target):
+                        result=win.capture(target)
+                        if result and not self.closed and epoch==self.watch_epoch and win.is_target_foreground(target):
+                            jpeg,thumb=result
+                    # Current foreground game context is optional, only under explicit watch permission.
+                    if jpeg is not None and epoch!=self.watch_epoch:jpeg=None
+                    if self.closed or jid!=self.job_id:return
+                    reply=api.chat(history,text,jpeg=jpeg,**self.memory_args(text,private and jpeg is None))
+                    self.job_event(jid,"got_reply",(reply,None,False,text))
+                except Exception as e:self.job_event(jid,"failed",(str(e),None))
+            threading.Thread(target=work,daemon=True).start()
+            return
+        if self.busy or self.speaking:
+            self.status.set("请等当前回复结束，或点静音。");return
+        try:
+            if not self.demo:
+                self.snapshot_config();self.snapshot_asr()
+            self.recorder.start()
+        except ValueError as e:self.status.set(str(e));self.open_panel();self.nb.select(2);return
+        except Exception:self.status.set("无法打开麦克风，请检查设备和 Windows 麦克风权限。");return
+        self.mic=True;self.miclabel.set("● 停止并发送");self.status.set("正在录音（最多 30 秒）；再次按快捷键停止。")
+        self.bubble_say("我在听……")
+    def stop_audio(self):
+        self.local_speech_cancel.set()
+        if self.local_speech_active:
+            self.local_runtime.close();self.local_speech_active=False
+        self.speaker.stop()
+    def mute(self):
+        self.voice.set(False);self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
+    def show_reply(self,reply,public=False):
+        if not reply:return
+        self.add_log("暖汐",reply,"pet"); self.bubble_say(reply,public); self.last_spoke=time.monotonic()
+        self.action_mode="talk";self.action_until=time.monotonic()+max(1.5,min(6,len(reply)/8))
+        # When the OBS stage is running, suppress private chat TTS to reduce accidental broadcast.
+        if self.voice.get() and win.WINDOWS and (public or self.stage.server is None or self.stage_private_voice.get()):
+            self.start_speech(reply)
+    def start_speech(self,reply,force_local=None,preview=False):
+        try:
+            cfg=force_local or (self.snapshot_voice_config() if self.tts_backend.get()=="omni" else None)
+        except ValueError as e:
+            self.status.set(str(e));self.add_log("语音",str(e),"notice");return
+        self.speaking=True;self.speech_id+=1;sid=self.speech_id
+        cancel=threading.Event();self.local_speech_cancel=cancel;self.local_speech_active=bool(cfg)
+        def work():
+            try:
+                if cfg:
+                    wav=self.local_runtime.synthesize(cfg,reply)
+                    if not cancel.is_set():self.speaker.play_wave(wav,cancel)
+                else:self.speaker.speak(reply)
+                if preview and not cancel.is_set():self.events.put(("voice_probe","试听完成。"))
+            except Exception as e:
+                if not cancel.is_set():
+                    msg="本地克隆语音失败："+str(e)[:450] if cfg else "朗读失败，请检查 Windows 中文语音包。"
+                    self.events.put(("voice_error",(sid,msg,preview)))
+            finally:self.events.put(("spoken",sid))
+        threading.Thread(target=work,daemon=True).start()
+    def read_events(self):
+        if self.closed:return
+        try:self.process_events()
+        except Exception as e:
+            self.job_id+=1;self.finish_job();self.public_pending=False
+            self.status.set("界面处理异常："+type(e).__name__+"。已恢复输入，可复制状态发给开发者。")
+        finally:
+            if not self.closed:self.root.after(100,self.read_events)
+    def process_events(self):
+        while True:
+            try:kind,payload=self.events.get_nowait()
+            except queue.Empty:break
+            if kind=="job":
+                jid,kind,payload=payload
+                if jid!=self.job_id:continue
+            if kind=="text_hotkey":self.toggle_quick()
+            elif kind=="mic_hotkey":self.toggle_mic()
+            elif kind=="stop_hotkey":
+                self.close_quick();self.cancel_current();self.mute()
+            elif kind=="notice":self.status.set(payload)
+            elif kind=="asr_detect":self.asr_status.set(payload)
+            elif kind=="voice_probe":
+                if self.voice_panel:self.direct_status.set(payload)
+            elif kind=="voice_error":
+                sid,msg,preview=payload
+                if sid==self.speech_id:
+                    self.status.set(msg);self.add_log("语音",msg,"notice")
+                    if preview and self.voice_panel:self.direct_status.set(msg)
+            elif kind=="spoken":
+                if payload!=self.speech_id:continue
+                self.speaking=False;self.local_speech_active=False
+                if self.public_speaking:self.public_speaking=False
+            elif kind=="bili_status":
+                src,msg=payload
+                if src==self.live_epoch:
+                    self.live_status.set(msg)
+                    if msg.startswith("B站弹幕已停止"):self.live_active=False;self.public.reset();self.live_epoch+=1;self.stage_update("idle")
+            elif kind=="danmaku":
+                src,item=payload
+                if src==self.live_epoch and self.live_active:self.enqueue_public(item)
+            elif kind=="public_reply":
+                src,item,reply,error=payload
+                self.finish_job();self.public_pending=False
+                if src!=self.live_epoch or not self.live_active:continue
+                if error:
+                    self.live_status.set(error);self.stage_update("idle");continue
+                if reply:
+                    self.live_status.set("已生成公开回复")
+                    self.stage_update("talk",reply,item.name,seconds=15)
+                    self.public_speaking=True
+                    self.show_reply(reply,public=True)
+                else:self.stage_update("idle")
+            elif kind=="recognized":
+                self.learn_private(payload);self.add_log("你（语音）",payload,"you")
+                self.job_kind="chat";self.job_deadline=time.monotonic()+60
+                self.status.set("语音识别成功，正在请求聊天模型…");self.private_stage("think")
+            elif kind=="capture_skip":
+                epoch,detail=payload;self.finish_job()
+                if epoch==self.watch_epoch:self.status.set(detail)
+            elif kind=="capture_sent":
+                epoch,thumb,auto=payload
+                if epoch==self.watch_epoch:
+                    self.last_thumb=thumb
+                    if auto:self.watch_count+=1
+                    self.status.set("已提交当前截图；等待模型回复。")
+            elif kind=="failed":
+                detail,epoch=payload;self.finish_job()
+                if self.private_stage_active:self.stage_update("idle")
+                if epoch is None or epoch==self.watch_epoch:
+                    if epoch is not None and self.watching:self.stop_watch()
+                    self.status.set(detail[:280]);self.add_log("系统",detail[:280],"notice");self.bubble_say("连接遇到点问题，看看控制台。")
+            elif kind=="got_reply":
+                reply,epoch,visual,usertext=payload[:4];self.finish_job()
+                private_game=not (len(payload)==6 and payload[4] and payload[5]==self.live_epoch)
+                if epoch is not None and epoch!=self.watch_epoch:continue
+                if usertext and getattr(self,"private_job_id",None)==self.job_id and not self.memory_private():
+                    self.status.set("已取消私聊回复：输出分享权限发生变化。请重新提问。");continue
+                if visual and not self.watching:self.approved_capture=None
+                self.status.set("已完成" if reply else "没什么需要提醒的，继续安静陪玩。")
+                if reply and usertext and self.voice.get() and self.stage.server is not None and not self.stage_private_voice.get():
+                    self.status.set("已收到聊天回复；OBS 舞台开启，私聊朗读已暂停。可在对话页勾选恢复。")
+                if reply:
+                    if usertext:self.history.extend([{"role":"user","content":usertext},{"role":"assistant","content":reply}]);self.history=self.history[-10:]
+                    publish=bool(visual and not private_game and self.watching and self.share_game.get() and self.stage.server)
+                    if publish:self.stage_update("talk",reply,"游戏观察",seconds=15)
+                    elif usertext:self.private_stage("talk",reply)
+                    self.show_reply(reply,public=publish)
+    def close(self):
+        self.closed=True;self.stop_watch();self.hotkeys.stop();self.recorder.cancel();self.stop_audio();self.local_runtime.close()
+        self.stop_live();self.stage.close();self.key.set("");self.root.destroy()
+
+def main():
+    win.dpi_aware()
+    root=tk.Tk()
+    App(root,demo="--demo" in sys.argv)
+    root.mainloop()
+if __name__=="__main__":main()

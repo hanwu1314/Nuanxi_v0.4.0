@@ -1,0 +1,58 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>暖汐 · OBS 透明舞台</title>
+<!-- 画面不重复展示署名。对外公开时须在直播间简介或其他合理位置保留完整署名、来源、授权链接；见 assets/ATTRIBUTION.txt。 -->
+<style>
+*{box-sizing:border-box} html,body{margin:0;width:100%;height:100%;background:transparent;overflow:hidden;font-family:"Microsoft YaHei",sans-serif;color:white}
+#stage{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding-bottom:12px}
+video,#idleFallback{width:min(100%,640px);height:auto;min-height:0;max-height:78%;object-fit:contain;display:block}
+#idleFallback{display:none}
+#caption{max-width:95%;min-height:68px;visibility:hidden;background:rgba(15,29,49,.88);border:1px solid #f4b188;border-radius:15px;padding:12px 16px;text-align:center;font-size:22px;font-weight:700;line-height:1.4;overflow-wrap:anywhere;box-shadow:0 5px 14px #09192b55}
+#speaker{display:block;color:#ffb17a;font-size:14px;margin-bottom:3px}#credit{visibility:hidden;font-size:11px;color:white;text-shadow:0 1px 3px #000;margin:6px} 
+</style></head><body><main id="stage">
+<video id="pet" muted autoplay loop playsinline></video><img id="idleFallback" src="/assets/idle-preview.png" alt="暖汐">
+<section id="caption"><span id="speaker"></span><span id="words"></span></section>
+<div id="credit">AI 陪玩 · 原创桌宠 / 暖汐</div>
+</main><script>
+const pet=document.getElementById('pet'),caption=document.getElementById('caption'),words=document.getElementById('words'),speaker=document.getElementById('speaker'),credit=document.getElementById('credit');
+const idleFallback=document.getElementById('idleFallback');
+let current='',character=true,connected=false,videoReady=false,lastAttempt=0;const allowed=new Set(['idle','think','talk','happy','surprise','sleep']);
+function showIdentity(){
+  pet.style.display=character&&connected&&videoReady?'block':'none';
+  idleFallback.style.display=(!character||!connected||!videoReady)?'block':'none';
+}
+function hideCaption(){words.textContent='';speaker.textContent='暖汐';caption.style.visibility='hidden';}
+function loadMode(n){
+  current=n;videoReady=false;lastAttempt=Date.now();showIdentity();
+  pet.src='/assets/'+n+'.webm';pet.play().catch(()=>{});
+}
+pet.addEventListener('playing',()=>{videoReady=true;showIdentity()});
+pet.addEventListener('error',()=>{videoReady=false;showIdentity()});
+function apply(s){
+  // Role choice changes only after a valid response explicitly requests it.
+  if(typeof s.character!=='boolean')throw Error('invalid state');
+  character=s.character;connected=true;
+  credit.textContent=character?'AI 陪玩 · 暖汐 · 原创角色':'AI 陪玩 · 暖汐 · 静态预览';
+  let n=allowed.has(s.mode)?s.mode:'idle';
+  if(character){
+    if(current!==n||(pet.error&&Date.now()-lastAttempt>2500))loadMode(n);
+    else if(pet.paused)pet.play().catch(()=>{});
+  }else{pet.pause();current='';videoReady=false;}
+  showIdentity();
+  words.textContent=s.caption||'';speaker.textContent=s.speaker?('回复 '+s.speaker):'暖汐';caption.style.visibility=s.caption?'visible':'hidden';
+  caption.style.flexShrink='0';
+  caption.style.fontSize=words.textContent.length>96?'16px':words.textContent.length>50?'19px':'22px';
+}
+function disconnected(){
+  // Keep the last confirmed identity; use the preloaded Q-version idle image.
+  // Hide stale subtitles immediately while the local server is unavailable.
+  connected=false;pet.pause();hideCaption();showIdentity();
+}
+async function tick(){
+  // Localhost only. Clear stale replies promptly even if the socket stalls.
+  const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),750);
+  try{let r=await fetch('/state',{cache:'no-store',signal:controller.signal});if(!r.ok)throw Error();apply(await r.json())}
+  catch{disconnected()}
+  finally{clearTimeout(timer);setTimeout(tick,300)}
+}
+showIdentity();
+tick();
+</script></body></html>

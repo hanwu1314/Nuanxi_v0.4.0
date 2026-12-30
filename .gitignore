@@ -1,0 +1,32 @@
+# Local Python environment and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+启动错误.txt
+*.tmp
+*.bak
+*.zip
+dist/
+build/
+
+# Settings, credentials, conversations and local media
+.env
+.env.*
+WhaleBuddy/
+settings*.json
+memory*.json
+api_keys*.json
+*.dpapi
+*.pem
+*.key
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.safetensors
+*.pt
+*.pth
+models/

@@ -1,0 +1,14 @@
+"""Check the shipped app files without reading settings, keys or voice data."""
+from pathlib import Path
+from sys import exit
+root=Path(__file__).resolve().parent
+required=['app.py','launcher.py','core.py','audio.py','platform_win.py','hotkeys.py','livestream.py','stage.html','comfy_asr.py','standalone_voice.py','voice_worker.py','secret_store.py','memory_store.py','memory_ui.py','assets/idle-static.png','requirements.txt']
+for mode in ['idle','think','talk','happy','surprise','sleep']:
+    required.extend([f'assets/{mode}.webm',f'assets/desktop/{mode}.png'])
+missing=[name for name in required if not (root/name).is_file() or (root/name).stat().st_size==0]
+if missing:
+    print("Incomplete installation; missing or empty files:")
+    for name in missing:print("  "+name)
+    print("Extract the complete archive to this folder, with its assets subfolder.")
+    exit(2)
+print("Nuanxi 0.4.0 files OK.")
