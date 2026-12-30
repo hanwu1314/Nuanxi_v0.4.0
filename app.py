@@ -7,6 +7,7 @@ from standalone_voice import (StandaloneVoice, VoiceConfig, DirectASR, find_pyth
                               VOICE_MODES, RESIDENT, BALANCED, CUSTOM, idle_label, check_idle)
 from voice_memory import VoiceMemory
 from core import Api, Config, changed
+from seven_chat import SevenChat
 import platform_win as win
 import secret_store
 from audio import Recorder, Speaker
@@ -53,7 +54,9 @@ class App:
         self.public_pending=False;self.live_status=None;self.actor_frames={};self.actor_timing={}
         self.q_character=False;self.public_speaking=False;self.private_stage_active=False
         self.action_mode="idle";self.action_until=0;self.action_frame_start=0; self.actor_mode=""
+        self.seven=SevenChat(self)
         self.init_ui()
+        self.seven.start()
         self.hotkeys.start(self.bindings)
         self.root.after(400,self.refresh_voice)
         if not demo:self.root.after(850,self.startup_voice)
@@ -248,6 +251,9 @@ class App:
         ttk.Combobox(row,textvariable=self.action_label,state="readonly",values=("待机","聊天","庆祝","受惊","思考","打瞌睡"),width=13).pack(side="left",padx=4)
         ttk.Button(row,text="播放动作",command=self.preview_action).pack(side="left",padx=4)
         self.add_log("暖汐","嗨！我是暖汐，给我接好 AI 接口，我就能陪你聊游戏啦。","pet")
+        ttk.Checkbutton(game,text="允许七日杀聊天（本次运行）",variable=self.seven.enabled,command=self.seven.toggle).pack(anchor="w")
+        ttk.Label(game,textvariable=self.seven.info,wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(2,5))
+        ttk.Label(game,text="用 /nx 加问题，只把游戏对话交给已配置的 AI。无需开启画面陪看。",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(0,10))
         ttk.Label(game,text="选定要看的游戏窗口",style="Heading.TLabel").pack(anchor="w")
         ttk.Label(game,text="只截取选中的、处于前台的游戏客户区；切出游戏会暂停。非前台不采集。画面中叠加的其他窗口也可能显示，勿在游戏窗口输入隐私信息。",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=8)
         self.combo=ttk.Combobox(game,textvariable=self.targetlabel,state="readonly",font=("Microsoft YaHei UI",10)); self.combo.pack(fill="x")
@@ -986,6 +992,7 @@ class App:
     def job_event(self,jid,kind,payload):
         self.events.put(("job",(jid,kind,payload)))
     def finish_job(self):
+        if self.job_kind=="seven":self.seven.cancel()
         self.busy=False;self.job_kind="";self.job_deadline=0
     def cancel_current(self,detail="已取消等待、暂停陪看和公开弹幕回复。可重新打字或说话；已发送请求可能仍在处理。"):
         old_kind=self.job_kind
@@ -1192,7 +1199,8 @@ class App:
             if kind=="job":
                 jid,kind,payload=payload
                 if jid!=self.job_id:continue
-            if kind=="text_hotkey":self.toggle_quick()
+            if kind.startswith("seven_"):self.seven.handle(kind,payload)
+            elif kind=="text_hotkey":self.toggle_quick()
             elif kind=="mic_hotkey":self.toggle_mic()
             elif kind=="stop_hotkey":
                 self.close_quick();self.cancel_current();self.mute()
@@ -1272,6 +1280,7 @@ class App:
                     elif usertext:self.private_stage("talk",reply)
                     self.show_reply(reply,public=publish)
     def close(self):
+        self.seven.close()
         self.warm_cancel.set();self.meter.close()
         self.closed=True;self.stop_watch();self.hotkeys.stop();self.recorder.cancel();self.stop_audio();self.local_runtime.close()
         self.stop_live();self.stage.close();self.key.set("");self.root.destroy()

@@ -77,11 +77,13 @@ class Api:
             raise RuntimeError("无法连接接口，请检查网络、地址及代理设置。") from None
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise RuntimeError("接口返回的内容不是有效 JSON，请检查接口地址。") from None
-    def chat(self, history, text, jpeg=None, proactive=False, public=False, memory=None):
+    def chat(self, history, text, jpeg=None, proactive=False, public=False, memory=None, game=False):
         message=text
         if jpeg is not None:
             message=[{"type":"text","text":text},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+base64.b64encode(jpeg).decode("ascii"),"detail":"low"}}]
         system=SYSTEM
+        if game:
+            system+="\n玩家正从《七日杀》亡灵遗产（Undead Legacy）游戏聊天框联系你。简短回答，不用富文本，不虚构当前画面、坐标或背包。"
         if not proactive and not public:
             system+="\n这是玩家主动与你交流。必须给出一两句自然中文回答，即使只是打招呼，也不要输出 SILENCE。"
         if public:

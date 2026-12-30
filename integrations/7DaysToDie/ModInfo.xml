@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xml>
+  <Name value="Nuanxi_LocalChat"/>
+  <DisplayName value="暖汐 · 七日杀游戏内聊天"/>
+  <Description value="在游戏聊天框输入 /nx 问题 或 /暖汐 问题，向本机暖汐提问。"/>
+  <Author value="Nuanxi"/>
+  <Version value="1.0.0"/>
+  <SkipWithAntiCheat value="true"/>
+</xml>
