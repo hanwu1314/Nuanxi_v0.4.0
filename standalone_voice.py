@@ -39,7 +39,6 @@ def wait_for_result(messages,op,timeout):
 @dataclass(frozen=True)
 class VoiceConfig:
     python:str=""
-    asr_model:str=""
     tts_model:str=""
     reference:str=""
     ref_text:str=""
@@ -62,18 +61,14 @@ def find_python(root):
             if candidate.is_file():return str(candidate.resolve())
     return ""
 
-def find_models(python, asr_dir=""):
-    """Suggest existing folders next to a selected runtime or saved ASR path."""
+def find_tts_model(python):
+    """Find an existing OmniVoice folder next to the selected interpreter."""
     roots=[]
-    if asr_dir:
-        roots.append(Path(asr_dir).parent)
     if python:
         folder=Path(python).parent
         for parent in (folder.parent,folder.parent.parent):
             roots.extend((parent/"ComfyUI"/"models",parent/"models"))
-    def locate(name):
-        return next((str(root/name) for root in roots if (root/name).is_dir()),"")
-    return locate("Qwen3-ASR"),locate("omnivoice")
+    return next((str(root/"omnivoice") for root in roots if (root/"omnivoice").is_dir()),"")
 
 class StandaloneVoice:
     def __init__(self,idle_seconds=None):
@@ -154,6 +149,7 @@ class StandaloneVoice:
             threading.Thread(target=read,daemon=True).start()
         return self._process,self._messages
     def request(self,cfg,op,timeout=180,cancel=None,**payload):
+        if op not in {"tts","probe","warmup"}:raise ValueError("未知的本地语音请求。")
         cfg.checked()
         with self._lock:generation=self._generation
         with self._request:
@@ -174,8 +170,7 @@ class StandaloneVoice:
                 if not result.get("ok"):raise ValueError(result.get("error","本地语音失败。"))
                 with self._lock:
                     if self._process is not p:raise ValueError("本地语音已释放。")
-                    if op=="warmup":self._loaded=payload["family"]
-                    elif op in ("asr","tts"):self._loaded="Qwen3-ASR" if op=="asr" else "OmniVoice"
+                    if op in ("tts","warmup"):self._loaded="OmniVoice"
                 return result["result"]
             except queue.Empty:
                 self.close();raise ValueError("本地语音推理超时，已结束语音进程；不会上传到云端。") from None
@@ -186,12 +181,7 @@ class StandaloneVoice:
                     if self._process is p:
                         self._active=None
                         self._schedule(cfg.idle_seconds if self.idle_seconds is None else self.idle_seconds)
-    def warmup(self,cfg,family,cancel=None):
-        return self.request(cfg,"warmup",family=family,cancel=cancel)
+    def warmup(self,cfg,cancel=None):
+        return self.request(cfg,"warmup",cancel=cancel)
     def probe(self,cfg):return self.request(cfg,"probe",timeout=45)
-    def transcribe(self,cfg,wav):return self.request(cfg,"asr",audio=base64.b64encode(wav).decode("ascii"))["text"]
     def synthesize(self,cfg,text,cancel=None):return base64.b64decode(self.request(cfg,"tts",text=text,timeout=120,cancel=cancel)["wav"],validate=True)
-
-class DirectASR:
-    def __init__(self,runtime,config):self.runtime=runtime;self.config=config.checked()
-    def transcribe(self,wav):return self.runtime.transcribe(self.config,wav)

@@ -229,4 +229,4 @@ class SevenChat:
         a.status.set("已回复七日杀聊天。")
         if req.share_caption and req.live_epoch == a.live_epoch:
             a.private_stage("talk", reply)
-        a.show_reply(reply)
+        a.show_reply(reply,interactive=True)

@@ -105,3 +105,31 @@ def forget_key(endpoint):
     if endpoint in data:
         del data[endpoint]
         _write(data)
+
+
+def _speech_scope(route):
+    if route not in ("bailian_flash", "bailian_plan"):
+        raise ValueError("未知语音服务。")
+    return "speech:" + route
+
+
+def load_speech_key(route):
+    name = _speech_scope(route)
+    try:
+        value = _read().get(name)
+        if not value:
+            return ""
+        return _dpapi(base64.b64decode(value, validate=True), name, True).decode("utf-8")
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
+def set_speech_key(route, key):
+    name = _speech_scope(route)
+    data = _read()
+    if key.strip():
+        encrypted = _dpapi(key.strip().encode("utf-8"), name)
+        data[name] = base64.b64encode(encrypted).decode("ascii")
+    else:
+        data.pop(name, None)
+    _write(data)

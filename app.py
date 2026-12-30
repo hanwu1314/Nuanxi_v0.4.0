@@ -2,8 +2,9 @@ import os, sys, math, json, time, threading, queue, webbrowser
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
-from comfy_asr import ComfyASR, DEFAULT_URL, DEFAULT_MODELS
-from standalone_voice import (StandaloneVoice, VoiceConfig, DirectASR, find_python, find_models,
+import bailian_tts as bt
+from speech_ui import SpeechSettings, DEFAULTS as SPEECH_DEFAULTS
+from standalone_voice import (StandaloneVoice, VoiceConfig, find_python, find_tts_model,
                               VOICE_MODES, RESIDENT, BALANCED, CUSTOM, idle_label, check_idle)
 from voice_memory import VoiceMemory
 from core import Api, Config, changed
@@ -45,6 +46,7 @@ class App:
         self.history=[]; self.targets=[]; self.target=None; self.watching=False
         self.watch_epoch=0; self.watch_count=0; self.approved_capture=None; self.last_thumb=None; self.last_scan=0
         self.busy=False; self.speaking=False; self.mic=False; self.closed=False
+        self.plan_job=None;self.skip_speech_job=None
         self.job_id=0; self.private_job_id=None; self.job_kind=""; self.job_deadline=0; self.speech_id=0
         self.quick_open=False;self.quick_previous=None;self.quick_popup=None
         self.after_once=None; self.watch_seconds=30; self.last_spoke=0
@@ -66,12 +68,18 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW",self.close)
 
     def load_settings(self):
-        default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"cloud","asr_backend_version":1,"stage_private_voice":False,"comfy_url":DEFAULT_URL,"comfy_models":DEFAULT_MODELS,"comfy_workflow":"","local_python":"","direct_asr_model":DEFAULT_MODELS,"direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
+        default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"off","asr_backend_version":2,"stage_private_voice":False,"local_python":"","direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
+        default.update(SPEECH_DEFAULTS)
         default.update(voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS))
         try:
             stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
             default.update({k:v for k,v in stored.items() if k in default})
-            if not stored.get("asr_backend_version"):default["asr_backend"]="cloud"
+            if not stored.get("asr_backend_version") or default["asr_backend"]!="cloud":
+                default["asr_backend"]="off"
+            default["asr_backend_version"]=2
+            if default["tts_backend"] not in ("system","omni",bt.FLASH,bt.PLAN):
+                default["tts_backend"]="system"
+            default["flash_background"]=default["flash_background"] is True
         except (OSError,ValueError,AttributeError): pass
         try:default["voice_idle"]=check_idle(int(default["voice_idle"]))
         except (TypeError,ValueError):default["voice_idle"]=BALANCED
@@ -80,7 +88,7 @@ class App:
         return default
 
     def save_settings(self):
-        try:self.read_idle()
+        try:self.read_idle();speech_settings=self.speech_ui.settings()
         except ValueError as e:
             self.status.set(str(e))
             if self.voice_panel:self.direct_status.set(str(e))
@@ -89,7 +97,8 @@ class App:
         except ValueError:
             self.status.set("设置未保存。请填写有效接口根地址，不要在地址中包含凭据或查询参数。")
             return False
-        self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":self.interval_value(),"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":1,"stage_private_voice":self.stage_private_voice.get(),"comfy_url":self.comfy_url.get(),"comfy_models":self.comfy_models.get(),"comfy_workflow":self.comfy_workflow.get(),"local_python":self.local_python.get(),"direct_asr_model":self.direct_asr_model.get(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
+        self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":self.interval_value(),"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":2,"stage_private_voice":self.stage_private_voice.get(),"local_python":self.local_python.get().strip(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
+        self.settings.update(speech_settings)
         self.settings["hotkeys"]=dict(self.bindings)
         self.local_runtime.set_idle(self.read_idle())
         saved=self.write_settings()
@@ -170,11 +179,7 @@ class App:
         self.model=tk.StringVar(value=self.settings["model"])
         self.stt_model=tk.StringVar(value=self.settings["stt_model"])
         self.asr_backend=tk.StringVar(value=self.settings["asr_backend"])
-        self.comfy_url=tk.StringVar(value=self.settings["comfy_url"])
-        self.comfy_models=tk.StringVar(value=self.settings["comfy_models"])
-        self.comfy_workflow=tk.StringVar(value=self.settings["comfy_workflow"])
         self.local_python=tk.StringVar(value=self.settings["local_python"])
-        self.direct_asr_model=tk.StringVar(value=self.settings["direct_asr_model"])
         self.direct_tts_model=tk.StringVar(value=self.settings["direct_tts_model"])
         self.suggest_voice_models()
         self.reference=tk.StringVar(value=self.settings["reference"])
@@ -221,8 +226,8 @@ class App:
         chat=self.add_tab("  对话  "); game=self.add_tab("  游戏陪看  "); conf=self.add_tab("  接口设置  ")
         live=self.add_tab(" B站直播 ")
         self.init_live(live)
-        stt=self.add_tab(" 本地语音 ")
-        self.init_local_asr(stt)
+        stt=self.add_tab(" 语音设置 ")
+        self.speech_ui=SpeechSettings(self,stt)
         mem=self.add_tab(" 记忆/人格 ",10)
         self.memory_panel=MemoryPanel(mem,self.memory,self.status)
         chat.grid_columnconfigure(0,weight=1);chat.grid_rowconfigure(1,weight=1)
@@ -233,7 +238,7 @@ class App:
         row=ttk.Frame(chat);row.grid(row=2,column=0,sticky="ew",pady=(10,0)); row.grid_columnconfigure(0,weight=1)
         self.text=tk.Entry(row,font=("Microsoft YaHei UI",11),bg="#EDF6FF",fg="#172A40",relief="flat")
         self.text.grid(row=0,column=0,sticky="ew",ipady=8);self.text.bind("<Return>",lambda _:self.send_text())
-        ttk.Button(row,text="发送",style="Accent.TButton",command=self.send_text).grid(row=0,column=1,padx=(7,0))
+        ttk.Button(row,textvariable=self.speech_ui.send_label,style="Accent.TButton",command=self.send_text).grid(row=0,column=1,padx=(7,0))
         controls=ttk.Frame(chat);controls.grid(row=3,column=0,sticky="ew",pady=(8,0))
         ttk.Button(controls,textvariable=self.miclabel,command=self.toggle_mic).pack(side="left")
         ttk.Checkbutton(controls,text="语音朗读",variable=self.voice).pack(side="left",padx=6)
@@ -249,6 +254,7 @@ class App:
         ttk.Label(row,text="动作：").pack(side="left")
         self.action_label=tk.StringVar(value="庆祝")
         ttk.Combobox(row,textvariable=self.action_label,state="readonly",values=("待机","聊天","庆祝","受惊","思考","打瞌睡"),width=13).pack(side="left",padx=4)
+        ttk.Button(row,text="朗读上一条",command=lambda:self.speech_ui.read_command("/朗读")).pack(side="right")
         ttk.Button(row,text="播放动作",command=self.preview_action).pack(side="left",padx=4)
         self.add_log("暖汐","嗨！我是暖汐，给我接好 AI 接口，我就能陪你聊游戏啦。","pet")
         ttk.Checkbutton(game,text="允许七日杀聊天（本次运行）",variable=self.seven.enabled,command=self.seven.toggle).pack(anchor="w")
@@ -283,7 +289,7 @@ class App:
             else:
                 ttk.Entry(conf,textvariable=var).grid(row=i*2+2,column=0,sticky="ew",ipady=4)
         ttk.Checkbutton(conf,text="OpenAI 参数（兼容服务若报 400 可取消勾选）",variable=self.openai_style).grid(row=9,column=0,sticky="w",pady=8)
-        ttk.Label(conf,text="DeepSeek Flash 支持聊天和识图。语音识别可在“本地语音”选项卡独立切换；系统朗读为本地语音。",wraplength=510,style="Muted.TLabel").grid(row=10,column=0,sticky="w")
+        ttk.Label(conf,text="DeepSeek Flash 支持聊天和识图。在“语音设置”中分别选择麦克风识别与回复朗读。",wraplength=510,style="Muted.TLabel").grid(row=10,column=0,sticky="w")
         ttk.Button(conf,text="保存非敏感设置",style="Accent.TButton",command=self.save_settings).grid(row=11,column=0,sticky="ew",pady=(10,4))
         ttk.Button(conf,text="离线体验（模拟对话，不识图）",command=self.toggle_demo).grid(row=12,column=0,sticky="ew",pady=4)
         ttk.Button(conf,text="退出桌宠",command=self.close).grid(row=13,column=0,sticky="ew",pady=4)
@@ -373,7 +379,7 @@ class App:
         self.quick_status=tk.StringVar(value="输入文字，Enter 发送 · Esc 取消")
         row=ttk.Frame(frame);row.pack(fill="x")
         ttk.Label(row,textvariable=self.quick_status,wraplength=355,style="Muted.TLabel").pack(side="left",fill="x",expand=True)
-        ttk.Button(row,text="发送",style="Accent.TButton",command=self.submit_quick).pack(side="right")
+        ttk.Button(row,textvariable=self.speech_ui.send_label,style="Accent.TButton",command=self.submit_quick).pack(side="right")
         q.bind("<Escape>",lambda _:(self.close_quick(),"break")[1])
     def toggle_quick(self):
         if self.quick_open:self.close_quick();return
@@ -403,52 +409,16 @@ class App:
         if len(text)>1000:self.quick_status.set("最多输入 1000 字。");return "break"
         if self.busy or self.mic:
             self.quick_status.set("其他任务处理中，请稍后再发。输入已保留。");return "break"
+        if self.speech_ui.read_command(text):
+            self.close_quick(clear=True);return "break"
         try:
             if not self.demo:self.snapshot_config()
         except ValueError as e:self.quick_status.set(str(e));return "break"
         if self.speaking:
             self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
         self.close_quick(clear=True)
-        self.ask(text)
+        self.ask(text,plan=self.speech_ui.plan_action())
         return "break"
-    def init_local_asr(self,tab):
-        ttk.Label(tab,text="语音转文字 · 云端优先",style="Heading.TLabel").pack(anchor="w")
-        ttk.Radiobutton(tab,text="独立 Qwen3-ASR（不启动 ComfyUI）",variable=self.asr_backend,value="direct").pack(anchor="w",pady=4)
-        ttk.Radiobutton(tab,text="本地 ComfyUI / Qwen3-ASR（旧模式）",variable=self.asr_backend,value="local").pack(anchor="w",pady=3)
-        ttk.Button(tab,text="独立语音 / OmniVoice 自定义音色设置",style="Accent.TButton",command=self.open_voice_panel).pack(fill="x",pady=4)
-        self.voice_controls(tab)
-        ttk.Radiobutton(tab,text="云端 ASR（当前推荐；上传录音，可能收费）",variable=self.asr_backend,value="cloud").pack(anchor="w",pady=3)
-        for title,var in (("ComfyUI 本机地址",self.comfy_url),("Qwen3-ASR 模型目录",self.comfy_models),("API 工作流 JSON（可选）",self.comfy_workflow)):
-            ttk.Label(tab,text=title).pack(anchor="w",pady=(9,2))
-            row=ttk.Frame(tab);row.pack(fill="x")
-            ttk.Entry(row,textvariable=var).pack(side="left",fill="x",expand=True,ipady=3)
-            if var is self.comfy_models:
-                ttk.Button(row,text="选择",command=lambda:self.choose_voice_path(self.comfy_models,"folder")).pack(side="left",padx=(5,0))
-            if var is self.comfy_workflow:
-                ttk.Button(row,text="选择",command=self.choose_workflow).pack(side="left",padx=(5,0))
-        ttk.Label(tab,text="启动 ComfyUI 后先检测。自动模式仅支持 AILab Qwen3-ASR；其他兼容插件使用已测试的 API 工作流。自动优先选择已安装的 0.6B 模型，推理后要求卸载。",wraplength=500,style="Muted.TLabel").pack(anchor="w",pady=9)
-        ttk.Button(tab,text="检测本地服务 / 节点（不加载模型）",command=self.detect_asr,style="Accent.TButton").pack(fill="x",pady=4)
-        ttk.Button(tab,text="保存设置",command=self.save_settings).pack(fill="x",pady=4)
-        self.asr_status=tk.StringVar(value="本地识别失败不会自动上传到云端。")
-        ttk.Label(tab,textvariable=self.asr_status,wraplength=500,style="Muted.TLabel").pack(anchor="w",pady=6)
-        ttk.Label(tab,text="录音仅送到本机 ComfyUI；本地 WAV 会保留在 input/WhaleBuddy_ASR/recording.wav，下次覆盖。识别文字仍发送给聊天模型。与其他 ComfyUI 任务共用资源。",wraplength=500,style="Muted.TLabel").pack(anchor="w",pady=4)
-    def choose_workflow(self):
-        path=filedialog.askopenfilename(parent=self.panel,title="选择已运行成功的 ComfyUI API 工作流",filetypes=[("JSON","*.json")])
-        if path:self.comfy_workflow.set(path)
-    def snapshot_asr(self):
-        if self.asr_backend.get()=="cloud":return None
-        if self.asr_backend.get()=="direct":return DirectASR(self.local_runtime,self.snapshot_voice_config())
-        return ComfyASR(self.comfy_url.get(),self.comfy_models.get(),self.comfy_workflow.get().strip())
-    def detect_asr(self):
-        if self.asr_backend.get()=="direct":self.open_voice_panel();self.probe_voice();return
-        try: local=ComfyASR(self.comfy_url.get(),self.comfy_models.get(),self.comfy_workflow.get().strip())
-        except ValueError as e:self.asr_status.set(str(e));return
-        self.asr_status.set("正在检测本机 ComfyUI…")
-        def work():
-            try:result=local.detect()
-            except Exception as e:result=str(e)
-            self.events.put(("asr_detect",result))
-        threading.Thread(target=work,daemon=True).start()
     def voice_controls(self,parent):
         row=ttk.Frame(parent);row.pack(fill="x",pady=(3,6))
         ttk.Label(row,textvariable=self.voice_info,style="Muted.TLabel").pack(side="left")
@@ -491,15 +461,11 @@ class App:
         if self.busy or self.speaking or self.mic or self.local_runtime.snapshot()[1]:
             if not automatic:self.status.set("请等当前任务完成后再预热。")
             return
-        if self.tts_backend.get()=="omni" and (self.voice.get() or not automatic):
-            family="OmniVoice"
-        elif self.asr_backend.get()=="direct":family="Qwen3-ASR"
-        elif not automatic:family="OmniVoice"
-        else:return
+        if automatic and (self.tts_backend.get()!="omni" or not self.voice.get()):return
         try:
             cfg=self.snapshot_voice_config()
             if not cfg.idle_seconds:raise ValueError("当前设置会立即释放模型，请先选择其他模式。")
-            path=cfg.tts_model if family=="OmniVoice" else cfg.asr_model
+            path=cfg.tts_model
             if not path or not Path(path).is_dir():raise ValueError("请先选择本地模型目录。")
         except ValueError as exc:
             self.status.set(str(exc))
@@ -510,7 +476,7 @@ class App:
         token=self.warm_cancel=threading.Event()
         def work():
             try:
-                self.local_runtime.warmup(cfg,family,token)
+                self.local_runtime.warmup(cfg,token)
             except Exception as e:
                 if not token.is_set():self.events.put(("warm_failed",(token,str(e)[:250])))
         threading.Thread(target=work,daemon=True).start()
@@ -522,7 +488,7 @@ class App:
         if not pid:
             text=self.warm_error or "独立语音未加载"
         else:
-            text={"warmup":"预热中","probe":"检测中","asr":"识别中","tts":"合成中"}.get(op,model or "语音进程")
+            text={"warmup":"预热中","probe":"检测中","tts":"合成中"}.get(op,model or "语音进程")
             if not op:
                 if deadline is None:text+=" · 常驻"
                 else:
@@ -538,8 +504,6 @@ class App:
         if self.local_speech_active:
             self.speech_id+=1;self.speaking=False;self.public_speaking=False
             self.stop_audio()
-        if self.job_kind=="asr" and self.asr_backend.get()=="direct":
-            self.job_id+=1;self.finish_job()
         self.local_runtime.close()
         msg="已停止独立语音进程，下次使用时重新加载。"
         self.status.set(msg)
@@ -549,14 +513,14 @@ class App:
         try:steps=int(self.voice_steps.get());speed=float(self.voice_speed.get());idle=int(self.voice_idle.get())
         except ValueError:raise ValueError("生成步数、语速、空闲秒数必须为数字。")
         idle=self.read_idle()
-        return VoiceConfig(self.local_python.get().strip(),self.direct_asr_model.get().strip(),
+        return VoiceConfig(self.local_python.get().strip(),
             self.direct_tts_model.get().strip(),self.reference.get().strip(),self.ref_text.get().strip(),
             self.local_device.get(),steps,speed,idle).checked()
     def open_voice_panel(self):
         if self.voice_panel is not None:
             self.voice_panel.deiconify();self.voice_panel.lift();win.exclude_from_capture(self.voice_panel.winfo_id(),self.protect_capture.get());return
         q=tk.Toplevel(self.panel);self.voice_panel=q
-        q.title("独立语音 · Qwen3-ASR / OmniVoice")
+        q.title("本地朗读 · OmniVoice")
         scale=max(1.,q.winfo_fpixels("1i")/96)
         q.geometry(f"{min(int(700*scale),q.winfo_screenwidth()-35)}x{min(int(775*scale),q.winfo_screenheight()-95)}")
         q.configure(bg=BG)
@@ -564,7 +528,6 @@ class App:
         form=self.scroll_body(q,q)
         ttk.Label(form,text="本地语音 · 不启动 ComfyUI",style="Heading.TLabel").pack(anchor="w")
         for label,var,kind in (("整合包实际使用的 python.exe",self.local_python,"python"),
-                ("Qwen3-ASR 模型目录",self.direct_asr_model,"folder"),
                 ("OmniVoice-bf16 模型目录",self.direct_tts_model,"folder"),
                 ("参考音频（WAV / MP3，需有权使用）",self.reference,"audio")):
             ttk.Label(form,text=label).pack(anchor="w",pady=(7,1))
@@ -593,10 +556,7 @@ class App:
         ttk.Label(form,textvariable=self.mode_info,style="Muted.TLabel").pack(anchor="w")
         self.choose_mode()
         self.voice_controls(form)
-        row=ttk.Frame(form);row.pack(fill="x",pady=2)
-        ttk.Radiobutton(row,text="朗读：OmniVoice 克隆",value="omni",variable=self.tts_backend).pack(side="left")
-        ttk.Radiobutton(row,text="系统朗读",value="system",variable=self.tts_backend).pack(side="left",padx=8)
-        ttk.Label(form,text="试听只测试克隆音色。聊天朗读请选 OmniVoice 并保存。显存仅统计本实例的独立语音进程。",wraplength=620,style="Muted.TLabel").pack(anchor="w",pady=5)
+        ttk.Label(form,text="试听只测试克隆音色。聊天朗读请在「语音设置」选 OmniVoice 并保存。显存仅统计本实例的独立语音进程。",wraplength=620,style="Muted.TLabel").pack(anchor="w",pady=5)
         row=ttk.Frame(form);row.pack(fill="x")
         ttk.Button(row,text="检测 Python / 模型",command=self.probe_voice,style="Accent.TButton").pack(side="left",fill="x",expand=True)
         ttk.Button(row,text="试听克隆音色",command=self.preview_voice).pack(side="left",padx=4)
@@ -612,12 +572,9 @@ class App:
             value=filedialog.askopenfilename(parent=self.voice_panel,filetypes=types)
         if value:
             var.set(value)
-            if var in (self.local_python,self.comfy_models):self.suggest_voice_models()
+            if var is self.local_python:self.suggest_voice_models()
     def suggest_voice_models(self):
-        asr,tts=find_models(self.local_python.get(),self.comfy_models.get())
-        if not self.direct_asr_model.get():self.direct_asr_model.set(self.comfy_models.get() or asr)
-        if not self.direct_tts_model.get():self.direct_tts_model.set(tts)
-        if not self.comfy_models.get():self.comfy_models.set(asr)
+        if not self.direct_tts_model.get():self.direct_tts_model.set(find_tts_model(self.local_python.get()))
     def find_runtime(self):
         path=filedialog.askdirectory(parent=self.voice_panel,title="选择 ComfyUI 整合包根目录")
         if not path:return
@@ -726,7 +683,9 @@ class App:
         self.suspend_private_output()
         try:
             if self.stage.server is None:self.stage_update("idle")
-            return self.stage.start()
+            url=self.stage.start()
+            self.speech_ui.update_send()
+            return url
         except OSError:
             self.live_status.set("本地端口8765被占用；请关闭其他使用它的程序。");return None
     def open_stage(self):
@@ -737,7 +696,7 @@ class App:
         url=self.ensure_stage()
         if url:self.root.clipboard_clear();self.root.clipboard_append(url);self.live_status.set("已复制："+url)
     def close_stage(self):
-        self.stop_live();self.stage.close();self.live_status.set("已关闭本地舞台，私聊语音恢复到原设置。")
+        self.stop_live();self.stage.close();self.speech_ui.update_send();self.live_status.set("已关闭本地舞台，私聊语音恢复到原设置。")
     def enqueue_public(self,item):
         if self.public.add(item):self.live_status.set("待回复弹幕："+str(len(self.public.pending))+" 条 / 已使用 "+str(self.public.count)+"/60")
     def simulate_danmaku(self):
@@ -807,7 +766,7 @@ class App:
             return
         self.previous_endpoint=self.endpoint.get()
         # Never send old provider credentials or transcript context to a new provider.
-        self.key.set("");self.history.clear()
+        self.key.set("");self.history.clear();self.speech_ui.last=""
         self.stop_watch();self.stop_live()
         self.status.set("接口已切换：输入该服务的 Key，或点击“读取”。")
     def set_preset(self,endpoint,model,stt,oa):
@@ -851,7 +810,7 @@ class App:
     def snapshot_config(self):
         return Config(self.endpoint.get().strip(),self.key.get().strip(),self.model.get().strip(),self.stt_model.get().strip(),self.openai_style.get()).checked()
     def toggle_demo(self):
-        self.stop_watch();self.stop_live();self.demo=not self.demo
+        self.stop_watch();self.stop_live();self.demo=not self.demo;self.speech_ui.update_send()
         self.status.set("离线模拟已开启（不联网、不识别图像）" if self.demo else "离线模拟已关闭")
     def pet_down(self,e):
         self.drag_origin=(e.x_root,e.y_root,self.root.winfo_x(),self.root.winfo_y())
@@ -943,7 +902,7 @@ class App:
         self.logbox.configure(state="disabled");self.logbox.see("end")
     def clear_chat(self):
         if self.busy: return
-        self.history.clear()
+        self.history.clear();self.speech_ui.last=""
         self.logbox.configure(state="normal");self.logbox.delete("1.0","end");self.logbox.configure(state="disabled")
     def refresh_windows(self):
         old=self.target
@@ -1063,12 +1022,14 @@ class App:
             self.status.set("正在处理其他任务；输入已保留。可点“取消等待”后重发。");return
         if self.speaking:
             self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
+        if self.speech_ui.read_command(text):
+            self.text.delete(0,"end");return
         try:
             if not self.demo:self.snapshot_config()
         except ValueError as e:
             self.status.set(str(e));self.nb.select(2);return
         self.text.delete(0,"end")
-        self.ask(text)
+        self.ask(text,plan=self.speech_ui.plan_action())
     def memory_private(self):
         # Never send recalled private data to the model for output that might be shared.
         if getattr(self,"live_active",False):return False
@@ -1089,7 +1050,7 @@ class App:
         if memory is not None and self.memory_private() and memory.learn(text):
             panel=getattr(self,"memory_panel",None)
             if panel:panel.refresh()
-    def ask(self,text):
+    def ask(self,text,plan=False):
         if self.busy:return
         if self.demo:
             self.learn_private(text);self.add_log("你",text,"you");self.show_reply("（离线模拟）好呀！让我陪你玩一会儿～")
@@ -1097,6 +1058,7 @@ class App:
         try:c=self.snapshot_config()
         except ValueError as e:self.status.set(str(e));self.nb.select(2);return
         self.add_log("你",text,"you"); jid=self.begin_job("chat",60);self.status.set("正在请求聊天模型…");self.private_stage("think")
+        self.plan_job=jid if plan else None
         private=self.memory_private();self.private_job_id=jid if private else None;self.learn_private(text)
         history=self.history[-10:] if private else []
         memargs=self.memory_args(text,private)
@@ -1107,6 +1069,11 @@ class App:
             except Exception as e:self.job_event(jid,"failed",(str(e),None))
         threading.Thread(target=work,daemon=True).start()
     def toggle_mic(self):
+        if self.asr_backend.get()!="cloud":
+            if self.mic:
+                self.recorder.cancel();self.mic=False;self.miclabel.set("🎙 开始说话")
+            self.status.set("麦克风识别已关闭。需要时请在「语音设置」开启云端识别。")
+            self.open_panel();self.nb.select(4);return
         if self.quick_open and not self.mic:
             self.quick_status.set("请先发送或关闭快捷聊天框，再开始录音。");return
         if self.mic:
@@ -1117,13 +1084,12 @@ class App:
             if self.demo:self.status.set("离线模式不会上传语音。");return
             try:
                 c=self.snapshot_config()
-                local=self.snapshot_asr()
             except ValueError as e:self.status.set(str(e));return
-            jid=self.begin_job("asr",210 if local else 105);self.status.set("本地 Qwen3-ASR 识别中…" if local else "正在云端识别语音…")
+            jid=self.begin_job("asr",105);self.status.set("正在云端识别语音…")
             target=self.target; epoch=self.watch_epoch; watch=self.watching and c==self.approved_capture; private=self.memory_private(); self.private_job_id=jid if private else None; history=self.history[-10:] if private else []
             def work():
                 try:
-                    api=Api(c); text=local.transcribe(wav) if local else api.transcribe(wav)
+                    api=Api(c); text=api.transcribe(wav)
                     if self.closed or jid!=self.job_id:return
                     if not text:self.job_event(jid,"failed",("没听清，试试再说一次。",None));return
                     self.job_event(jid,"recognized",text)
@@ -1144,7 +1110,7 @@ class App:
             self.status.set("请等当前回复结束，或点静音。");return
         try:
             if not self.demo:
-                self.snapshot_config();self.snapshot_asr()
+                self.snapshot_config()
             self.recorder.start()
         except ValueError as e:self.status.set(str(e));self.open_panel();self.nb.select(2);return
         except Exception:self.status.set("无法打开麦克风，请检查设备和 Windows 麦克风权限。");return
@@ -1152,35 +1118,59 @@ class App:
         self.bubble_say("我在听……")
     def stop_audio(self):
         self.local_speech_cancel.set()
+        if self.speech_ui.status.get().startswith("正在"):
+            self.speech_ui.status.set("已停止本机朗读。")
         if self.local_speech_active:
             self.local_runtime.close();self.local_speech_active=False
         self.speaker.stop()
     def mute(self):
         self.voice.set(False);self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
-    def show_reply(self,reply,public=False):
+    def show_reply(self,reply,public=False,interactive=False,explicit=False):
         if not reply:return
         self.add_log("暖汐",reply,"pet"); self.bubble_say(reply,public); self.last_spoke=time.monotonic()
         self.action_mode="talk";self.action_until=time.monotonic()+max(1.5,min(6,len(reply)/8))
-        # When the OBS stage is running, suppress private chat TTS to reduce accidental broadcast.
-        if self.voice.get() and win.WINDOWS and (public or self.stage.server is None or self.stage_private_voice.get()):
-            self.start_speech(reply)
-    def start_speech(self,reply,force_local=None,preview=False):
+        if interactive and not public:self.speech_ui.last=reply
+        if self.skip_speech_job==self.job_id:return
+        if not self.voice.get() or not win.WINDOWS:return
+        if not public and self.stage.server is not None and not self.stage_private_voice.get():return
+        mode=self.tts_backend.get()
+        if mode==bt.PLAN and not explicit:return
+        if mode==bt.FLASH and not interactive and not self.speech_ui.vars["flash_background"].get():return
+        if mode in bt.MODELS and self.demo:return
+        self.start_speech(reply,explicit=explicit,public=public)
+    def start_speech(self,reply,force_local=None,preview=False,explicit=False,public=False):
+        if self.speaking:return
+        mode=self.tts_backend.get()
+        cloud=None
         try:
-            cfg=force_local or (self.snapshot_voice_config() if self.tts_backend.get()=="omni" else None)
+            if not force_local and mode in bt.MODELS:
+                if self.demo or (mode==bt.PLAN and (not explicit or public)):return
+                cloud=self.speech_ui.options()
+                self.speech_ui.status.set("正在请求百炼语音…")
+            cfg=force_local or (self.snapshot_voice_config() if mode=="omni" else None)
         except ValueError as e:
+            self.speech_ui.status.set(str(e))
             self.status.set(str(e));self.add_log("语音",str(e),"notice");return
+        self.public_speaking=public
         self.speaking=True;self.speech_id+=1;sid=self.speech_id
         cancel=threading.Event();self.local_speech_cancel=cancel;self.local_speech_active=bool(cfg)
         def work():
             try:
-                if cfg:
+                if cloud:
+                    delay=bt.speak(cloud,reply,cancel)
+                    if delay is not None and not cancel.is_set():
+                        msg=("试听完成" if preview else "朗读完成")+f" · 首段音频 {delay:.2f} 秒"
+                        self.events.put(("speech_status",(sid,msg)))
+                elif cfg:
                     wav=self.local_runtime.synthesize(cfg,reply,cancel)
                     if not cancel.is_set():self.speaker.play_wave(wav,cancel)
                 else:self.speaker.speak(reply)
-                if preview and not cancel.is_set():self.events.put(("voice_probe","试听完成。"))
+                if preview and not cloud and not cancel.is_set():
+                    self.events.put(("speech_status",(sid,"试听完成。")))
             except Exception as e:
                 if not cancel.is_set():
-                    msg="本地克隆语音失败："+str(e)[:450] if cfg else "朗读失败，请检查 Windows 中文语音包。"
+                    if cloud:msg=str(e) if isinstance(e,bt.SpeechError) else "百炼朗读失败，请检查音频输出设备。"
+                    else:msg="本地克隆语音失败："+str(e)[:450] if cfg else "朗读失败，请检查 Windows 中文语音包。"
                     self.events.put(("voice_error",(sid,msg,preview)))
             finally:self.events.put(("spoken",sid))
         threading.Thread(target=work,daemon=True).start()
@@ -1212,12 +1202,17 @@ class App:
                     self.status.set("语音预热失败。"+error)
                     if self.voice_panel:self.direct_status.set(self.status.get())
             elif kind=="notice":self.status.set(payload)
-            elif kind=="asr_detect":self.asr_status.set(payload)
+            elif kind=="speech_status":
+                sid,msg=payload
+                if sid==self.speech_id:
+                    self.speech_ui.status.set(msg)
+                    if self.voice_panel and self.local_speech_active:self.direct_status.set(msg)
             elif kind=="voice_probe":
                 if self.voice_panel:self.direct_status.set(payload)
             elif kind=="voice_error":
                 sid,msg,preview=payload
                 if sid==self.speech_id:
+                    self.speech_ui.status.set(msg)
                     self.status.set(msg);self.add_log("语音",msg,"notice")
                     if preview and self.voice_panel:self.direct_status.set(msg)
             elif kind=="spoken":
@@ -1241,7 +1236,6 @@ class App:
                 if reply:
                     self.live_status.set("已生成公开回复")
                     self.stage_update("talk",reply,item.name,seconds=15)
-                    self.public_speaking=True
                     self.show_reply(reply,public=True)
                 else:self.stage_update("idle")
             elif kind=="recognized":
@@ -1278,11 +1272,13 @@ class App:
                     publish=bool(visual and not private_game and self.watching and self.share_game.get() and self.stage.server)
                     if publish:self.stage_update("talk",reply,"游戏观察",seconds=15)
                     elif usertext:self.private_stage("talk",reply)
-                    self.show_reply(reply,public=publish)
+                    self.show_reply(reply,public=publish,interactive=bool(usertext),
+                                    explicit=bool(usertext and self.plan_job==self.job_id and self.speech_ui.plan_action()))
     def close(self):
         self.seven.close()
         self.warm_cancel.set();self.meter.close()
         self.closed=True;self.stop_watch();self.hotkeys.stop();self.recorder.cancel();self.stop_audio();self.local_runtime.close()
+        for key in self.speech_ui.keys.values():key.set("")
         self.stop_live();self.stage.close();self.key.set("");self.root.destroy()
 
 def main():

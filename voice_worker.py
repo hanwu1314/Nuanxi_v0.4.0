@@ -1,4 +1,4 @@
-"""Independent local Qwen3-ASR / OmniVoice worker. No ComfyUI server, no remote audio."""
+"""Independent local OmniVoice worker. No ComfyUI server, no remote audio."""
 import os
 # Never auto-download weights in this worker.
 os.environ["HF_HUB_OFFLINE"]="1"
@@ -73,7 +73,6 @@ def inference_kernels(device):
                     return masked_attention(q,k,v,mask,kw.get("scale"))
             return func(*args,**kw)
 
-    # Avoid the CPU flash-attention performance cliff for long, unmasked ASR input.
     backend=nullcontext()
     if hasattr(torch.nn,"attention") and hasattr(torch.nn.attention,"sdpa_kernel"):
         backend=torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
@@ -81,49 +80,16 @@ def inference_kernels(device):
         yield
 
 
-def native_asr_available():
-    try:
-        return importlib.util.find_spec("transformers.models.qwen3_asr") is not None
-    except (ModuleNotFoundError, ValueError):
-        return False
-
-
-class NativeASR:
-    """Support HF-native Qwen3-ASR weights in recent Transformers builds."""
-    def __init__(self, path, device, dtype):
-        from transformers import AutoProcessor, AutoModelForMultimodalLM
-        self.processor = AutoProcessor.from_pretrained(path, local_files_only=True)
-        self.model = AutoModelForMultimodalLM.from_pretrained(
-            path, dtype=dtype, device_map=device, local_files_only=True
-        ).eval()
-
-    def transcribe(self, samples, rate):
-        if rate != 16000:
-            from math import gcd
-            from scipy.signal import resample_poly
-            divisor = gcd(rate, 16000)
-            samples = resample_poly(samples, 16000 // divisor, rate // divisor)
-        inputs = self.processor.apply_transcription_request(audio=samples, prompt="暖汐")
-        inputs = inputs.to(self.model.device, self.model.dtype)
-        ids = self.model.generate(**inputs, max_new_tokens=256)
-        tokens = ids[:, inputs["input_ids"].shape[1]:]
-        result = self.processor.decode(tokens, return_format="parsed")[0]
-        return (result.get("transcription", "") if isinstance(result, dict) else str(result)).strip()
-
-
-def resolve_model(path, family):
+def resolve_model(path):
+    family="OmniVoice"
     p=Path(path).expanduser()
     if not path or not p.is_dir():raise ValueError(f"{family} 模型目录不存在，请选择包含 config.json 和权重的文件夹。")
     def valid(d):
         return (d/"config.json").is_file() and any(d.glob("*.safetensors"))
     if valid(p):return str(p.resolve())
     dirs=[d for d in p.iterdir() if d.is_dir() and valid(d)]
-    if family=="Qwen3-ASR":
-        dirs=[d for d in dirs if "asr" in d.name.lower() and "aligner" not in d.name.lower()]
-        dirs.sort(key=lambda d: ("0.6b" not in d.name.lower(),d.name.lower()))
-    else:
-        dirs=[d for d in dirs if "omnivoice" in d.name.lower()]
-        dirs.sort(key=lambda d: ("bf16" not in d.name.lower(),d.name.lower()))
+    dirs=[d for d in dirs if "omnivoice" in d.name.lower()]
+    dirs.sort(key=lambda d: ("bf16" not in d.name.lower(),d.name.lower()))
     if not dirs:raise ValueError(f"{family} 未找到完整的本地模型（config.json + safetensors）；不会自动下载。")
     return str(dirs[0].resolve())
 
@@ -134,24 +100,19 @@ class Runtime:
         self.model=None;self.key=None;self.prompt=None;self.prompt_key=None
     def probe(self, cfg):
         results={}
-        for mod in ("torch","transformers","soundfile","qwen_asr","omnivoice"):
+        for mod in ("torch","transformers","soundfile","omnivoice"):
             try:results[mod]=bool(importlib.util.find_spec(mod))
             except Exception:results[mod]=False
         import torch
-        if native_asr_available():
-            results["Qwen3-ASR (Transformers)"]=True
-            if not results["qwen_asr"]:
-                del results["qwen_asr"]
-        for mod,attr in (("omnivoice","OmniVoice"),("qwen_asr","Qwen3ASRModel"),("soundfile","read")):
+        for mod,attr in (("omnivoice","OmniVoice"),("soundfile","read")):
             if results.get(mod):
                 try:getattr(importlib.import_module(mod),attr)
                 except Exception as e:results[mod]=type(e).__name__+": "+str(e)[:180]
         gpu=torch.cuda.is_available()
         name=torch.cuda.get_device_name(0) if gpu else "未通过 PyTorch 检测到 GPU"
         paths={}
-        for family,k in (("Qwen3-ASR","asr_model"),("OmniVoice","tts_model")):
-            try:paths[family]=resolve_model(cfg.get(k,""),family)
-            except Exception as e:paths[family]=str(e)
+        try:paths["OmniVoice"]=resolve_model(cfg.get("tts_model",""))
+        except Exception as e:paths["OmniVoice"]=str(e)
         return {"python":sys.executable,"torch":str(torch.__version__),"hip":str(getattr(torch.version,"hip",None)),
                 "gpu":name,"modules":results,"models":paths}
     def device(self, requested):
@@ -171,41 +132,19 @@ class Runtime:
                 import torch
                 if torch.cuda.is_available():torch.cuda.empty_cache()
             except Exception:pass
-    def model_for(self, family, cfg):
+    def model_for(self,cfg):
         import torch
-        path=resolve_model(cfg["asr_model" if family=="Qwen3-ASR" else "tts_model"],family)
+        path=resolve_model(cfg["tts_model"])
         device,dtype=self.device(cfg.get("device","auto"))
         if device=="cpu" and cpu_kernels_available(torch) and torch.get_num_threads()>6:
             torch.set_num_threads(6)
-        key=(family,path,device,dtype)
+        key=("OmniVoice",path,device,dtype)
         if key!=self.key:
             self.release()
-            if family=="Qwen3-ASR":
-                if native_asr_available() and ("-hf" in Path(path).name.lower()
-                                              or not importlib.util.find_spec("qwen_asr")):
-                    self.model=NativeASR(path,device,dtype)
-                else:
-                    from qwen_asr import Qwen3ASRModel
-                    self.model=Qwen3ASRModel.from_pretrained(path,device_map=device,dtype=dtype,
-                        max_inference_batch_size=1,max_new_tokens=256,local_files_only=True)
-            else:
-                from omnivoice import OmniVoice
-                self.model=OmniVoice.from_pretrained(path,device_map=device,dtype=dtype,local_files_only=True)
+            from omnivoice import OmniVoice
+            self.model=OmniVoice.from_pretrained(path,device_map=device,dtype=dtype,local_files_only=True)
             self.key=key
         return self.model
-    def asr(self,cfg,data):
-        import soundfile as sf
-        import torch
-        wav=base64.b64decode(data,validate=True)
-        if not wav or len(wav)>8*1024*1024:raise ValueError("录音过长或无效。")
-        samples,rate=sf.read(io.BytesIO(wav),dtype="float32")
-        model=self.model_for("Qwen3-ASR",cfg)
-        if getattr(samples,"ndim",1)>1:samples=samples.mean(axis=1)
-        with torch.inference_mode(),inference_kernels(self.key[2]):
-            if isinstance(model,NativeASR):
-                return {"text":model.transcribe(samples,rate)[:1000]}
-            result=model.transcribe(audio=(samples,rate),language=None)
-        return {"text":str(result[0].text).strip()[:1000] if result else ""}
     def tts(self,cfg,text):
         import torch
         import soundfile as sf
@@ -216,7 +155,7 @@ class Runtime:
         if not text.strip() or len(text)>500:raise ValueError("朗读文字须为 1–500 字。")
         step=max(8,min(64,int(cfg.get("steps",16))))
         speed=max(.7,min(2.,float(cfg.get("speed",1.3))))
-        model=self.model_for("OmniVoice",cfg)
+        model=self.model_for(cfg)
         key=(str(ref.resolve()),ref.stat().st_mtime_ns,ref_text)
         with torch.inference_mode(),inference_kernels(self.key[2]):
             kwargs={"text":text,"num_step":step,"speed":speed,"guidance_scale":2.0}
@@ -249,12 +188,11 @@ class Runtime:
         op=msg.get("op")
         if op=="probe":return self.probe(cfg)
         if op=="warmup":
-            family=msg["family"]
-            if family not in ("OmniVoice","Qwen3-ASR"):raise ValueError("预热模型无效。")
-            model=self.model_for(family,cfg)
+            if msg.get("family","OmniVoice")!="OmniVoice":raise ValueError("预热模型无效。")
+            model=self.model_for(cfg)
             # Initialize GPU kernels silently. Never open the user's reference or microphone.
             warmed=False
-            if family=="OmniVoice" and self.key[2]!="cpu":
+            if self.key[2]!="cpu":
                 import torch
                 import numpy as np
                 rate=int(model.sampling_rate or 24000)
@@ -267,8 +205,7 @@ class Runtime:
                 except (TypeError,ValueError,AttributeError):
                     # Older implementations may require a file or voiced input.
                     pass
-            return {"model":family,"device":self.key[2],"gpu_warmed":warmed}
-        if op=="asr":return self.asr(cfg,msg["audio"])
+            return {"model":"OmniVoice","device":self.key[2],"gpu_warmed":warmed}
         if op=="tts":return self.tts(cfg,msg["text"])
         raise ValueError("未知的本地语音请求。")
 
