@@ -5,6 +5,13 @@ from app import App
 
 
 class WatchTests(unittest.TestCase):
+    def test_pet_size(self):
+        from app import fit_pet_size
+        self.assertEqual(fit_pet_size(1,1920,1080),75)
+        self.assertEqual(fit_pet_size(400,1920,1080),300)
+        self.assertEqual(fit_pet_size(300,800,600),250)
+        self.assertEqual(fit_pet_size(200,1920,1080),200)
+
     def test_bounds(self):
         a=Mock()
         for low,high in (("","20"),("15","15"),("16","15"),("14","16"),("30","301")):

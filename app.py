@@ -74,6 +74,14 @@ def desktop_frame(image, color_key=True):
     return frame
 
 
+PET_SIZES=(75,100,125,150,175,200,225,250,275,300)
+
+
+def fit_pet_size(percent,sw,sh):
+    sizes=[v for v in PET_SIZES if 270*v<=sw*100 and 234*v<=sh*100]
+    return min(sizes or [75],key=lambda v:abs(v-percent))
+
+
 class App:
     def __init__(self,root,demo=False):
         self.root=root; self.demo=demo; self.events=queue.Queue()
@@ -117,7 +125,7 @@ class App:
     def load_settings(self):
         default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"off","asr_backend_version":2,"stage_private_voice":False,"local_python":"","direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
         default.update(SPEECH_DEFAULTS)
-        default.update(sleep_doll="DeepSeek娘",interval_max=None,auto_actions=True,idle_actions=True,voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
+        default.update(pet_percent=100,sleep_doll="DeepSeek娘",interval_max=None,auto_actions=True,idle_actions=True,voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
         try:
             stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
             default.update({k:v for k,v in stored.items() if k in default})
@@ -133,6 +141,7 @@ class App:
             high=int(default["interval_max"] or min(300,low*2))
             if not low<high<=300:raise ValueError
         except (ValueError,TypeError,OverflowError):low,high=30,60
+        if default["pet_percent"] not in PET_SIZES:default["pet_percent"]=100
         if default["sleep_doll"] not in reactions.DOLL_OPTIONS:default["sleep_doll"]="DeepSeek娘"
         default.update(interval=low,interval_max=high)
         default["chat_profiles"]=chat_profiles(default["chat_profiles"],default)
@@ -156,7 +165,7 @@ class App:
         self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":bounds[0],"interval_max":bounds[1],"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":2,"stage_private_voice":self.stage_private_voice.get(),"local_python":self.local_python.get().strip(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
         self.settings["chat_profiles"]=chat_profiles(previous,self.settings)
         self.settings.update(speech_settings)
-        self.settings.update(sleep_doll=self.doll.get(),auto_actions=self.auto_actions.get(),idle_actions=self.idle_actions.get())
+        self.settings.update(pet_percent=self.pet_percent,sleep_doll=self.doll.get(),auto_actions=self.auto_actions.get(),idle_actions=self.idle_actions.get())
         self.settings["hotkeys"]=dict(self.bindings)
         self.local_runtime.set_idle(self.read_idle())
         saved=self.write_settings()
@@ -217,13 +226,18 @@ class App:
             try:r.attributes("-transparentcolor",TRANS)
             except tk.TclError:r.configure(bg=BG)
         else: r.configure(bg=BG)
-        w,h=270,234
+        self.pet_percent=fit_pet_size(self.settings["pet_percent"],r.winfo_screenwidth(),r.winfo_screenheight())
+        self.size_label=tk.StringVar(value=f"{self.pet_percent}%")
+        self.hd_image=None;self.hd_photo=None;self.hd_name=None
+        self.zoom_pending=None
+        w,h=self.scaled(270),self.scaled(234)
         r.geometry(f"{w}x{h}+{max(0,r.winfo_screenwidth()-w-30)}+{max(0,r.winfo_screenheight()-h-100)}")
         self.cv=tk.Canvas(r,width=w,height=h,bg=TRANS if win.WINDOWS else BG,highlightthickness=0)
         self.cv.pack()
-        self.bubble_font=tkfont.Font(root=r,family="Microsoft YaHei UI",size=-14)
+        self.cv.bind("<MouseWheel>",self.pet_wheel)
+        self.bubble_font=tkfont.Font(root=r,family="Microsoft YaHei UI",size=-self.scaled(14))
         self.bubble_start=time.monotonic()
-        self.bubble_pages=reactions.Pages(self.bubble,self.bubble_font.measure)
+        self.bubble_pages=reactions.Pages(self.bubble,self.line_width)
         self.bubble_until=self.bubble_start+8
         self.stage_hold=""
         self.cv.bind("<ButtonPress-1>",self.pet_down); self.cv.bind("<B1-Motion>",self.pet_drag); self.cv.bind("<ButtonRelease-1>",self.pet_up)
@@ -341,6 +355,7 @@ class App:
         picker.pack(side="left",padx=6)
         picker.bind("<<ComboboxSelected>>",self.save_doll)
         ttk.Button(toys,text="预览玩偶",command=self.preview_doll).pack(side="left")
+        self.size_controls(chat,True).grid(row=11,column=0,sticky="ew",pady=(4,0))
         self.add_log("暖汐","嗨！我是暖汐，给我接好 AI 接口，我就能陪你聊游戏啦。","pet")
         ttk.Checkbutton(game,text="允许七日杀聊天（本次运行）",variable=self.seven.enabled,command=self.seven.toggle).pack(anchor="w")
         ttk.Label(game,textvariable=self.seven.info,wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(2,5))
@@ -709,11 +724,96 @@ class App:
         except ValueError as e:self.direct_status.set(str(e));return
         self.direct_status.set("正在生成试听音频（可能需要加载模型）…")
         self.start_speech("大家好呀，我是暖汐，今天也陪你一起玩游戏！",force_local=cfg,preview=True)
+    def scaled(self,value):
+        return round(value*self.pet_percent/100)
+
+    def line_width(self,text):
+        return self.bubble_font.measure(text)*100/self.pet_percent
+
+    def size_controls(self,parent,link=False):
+        row=ttk.Frame(parent)
+        ttk.Label(row,text="桌宠大小").pack(side="left")
+        box=ttk.Combobox(row,textvariable=self.size_label,state="readonly",
+                         values=[f"{v}%" for v in PET_SIZES],width=7)
+        box.pack(side="left",padx=6)
+        box.bind("<<ComboboxSelected>>",lambda _:self.resize_pet(int(self.size_label.get()[:-1])))
+        ttk.Button(row,text="恢复 100%",command=lambda:self.resize_pet(100)).pack(side="left")
+        ttk.Label(row,text="鼠标放在桌宠上滚轮缩放",style="Muted.TLabel").pack(side="left",padx=8)
+        if link:
+            ttk.Button(row,text="采集设置",command=lambda:self.nb.select(3)).pack(side="left")
+        return row
+
+    def pet_wheel(self,event):
+        if event.delta and not self.drag_origin:
+            self.resize_pet(self.pet_percent+(25 if event.delta>0 else -25))
+        return "break"
+
+    def resize_pet(self,requested):
+        root=self.root
+        sw,sh=root.winfo_screenwidth(),root.winfo_screenheight()
+        percent=fit_pet_size(requested,sw,sh)
+        self.size_label.set(f"{percent}%")
+        if percent==self.pet_percent:return
+        cx=root.winfo_x()+self.scaled(135)
+        foot=root.winfo_y()+self.scaled(205)
+        self.pet_percent=percent
+        w,h=self.scaled(270),self.scaled(234)
+        x=max(0,min(sw-w,cx-self.scaled(135)))
+        y=max(0,min(sh-h,foot-self.scaled(205)))
+        root.geometry(f"{w}x{h}+{x}+{y}")
+        self.cv.configure(width=w,height=h)
+        self.head_pat.reset()
+        self.hd_photo=None;self.fallback_photo=None
+        self.bubble_font.configure(size=-self.scaled(14))
+        if self.bubble:
+            self.bubble_pages=reactions.Pages(self.bubble,self.line_width)
+            self.bubble_until=max(self.bubble_until,self.bubble_start+self.bubble_pages.duration)
+        self.settings["pet_percent"]=percent
+        if self.zoom_pending:root.after_cancel(self.zoom_pending)
+        self.zoom_pending=root.after(350,self.save_size)
+        self.status.set(f"桌宠 {percent}% · 窗口 {w}×{h}")
+
+    def save_size(self):
+        self.zoom_pending=None
+        if self.write_settings():
+            self.status.set(f"已保存桌宠大小 {self.pet_percent}% · {self.scaled(270)}×{self.scaled(234)}")
+
+    def scaled_frame(self,mode,idx,elapsed):
+        # Decode only the current HD clip, retaining just one resized Tk frame.
+        if self.hd_name!=mode:
+            if self.hd_image:self.hd_image.close()
+            self.hd_name=mode;self.hd_image=None;self.hd_photo=None;self.hd_index=-1
+            try:
+                self.hd_image=Image.open(Path(__file__).parent/"assets"/"hd"/(mode+".webp"))
+                self.hd_index=-1;self.hd_until=elapsed
+            except (OSError,ValueError):pass
+        im=self.hd_image
+        if im is not None:
+            try:
+                while elapsed>=self.hd_until:
+                    self.hd_index=(self.hd_index+1)%im.n_frames
+                    im.seek(self.hd_index);im.load()
+                    self.hd_until+=max(.016,im.info.get("duration",83)/1000)
+                    self.hd_photo=None
+                if self.hd_photo is None:
+                    side=self.scaled(174)
+                    image=im.convert("RGBA").resize((side,side),Image.Resampling.LANCZOS)
+                    self.hd_photo=ImageTk.PhotoImage(desktop_frame(image,color_key=win.WINDOWS))
+                return self.hd_photo
+            except (OSError,ValueError,EOFError):
+                im.close();self.hd_image=None;self.hd_photo=None
+        if self.hd_photo is None or self.hd_index!=idx:
+            frame=self.actor_frames.get(mode,self.actor_frames["idle"])[idx]
+            image=ImageTk.getimage(frame).resize((self.scaled(264),self.scaled(168)),Image.Resampling.LANCZOS)
+            self.hd_photo=ImageTk.PhotoImage(desktop_frame(image,color_key=win.WINDOWS))
+            self.hd_index=idx
+        return self.hd_photo
+
     def init_live(self,live):
         ttk.Label(live,text="B站 · Q版陪玩直播",style="Heading.TLabel").pack(anchor="w")
         self.character_var=tk.BooleanVar(value=True)
         ttk.Label(live,text="窗口源选「暖汐 · 桌宠」和 Windows 图形捕获，自动模式可能出现紫底。",wraplength=520).pack(anchor="w",pady=4)
-        ttk.Label(live,text="原创电竞椅互动六组透明动画。公开再分发请遵守素材许可；参见 assets/ATTRIBUTION.txt。",wraplength=505,style="Muted.TLabel").pack(anchor="w")
+        self.size_controls(live).pack(anchor="w",pady=3)
         ttk.Checkbutton(live,text="允许 OBS 窗口采集可拖动桌宠（含回复气泡）",variable=self.obs_pet_capture,command=self.toggle_obs_capture_main).pack(anchor="w",pady=3)
         ttk.Checkbutton(live,text="窗口黑屏/不透明时：紫色抠像兼容背景（OBS 用颜色键）",variable=self.obs_capture_compat,command=self.toggle_obs_capture).pack(anchor="w",pady=2)
         line=ttk.Frame(live);line.pack(fill="x",pady=5)
@@ -1016,7 +1116,7 @@ class App:
         if self.drag_origin or self.busy or self.mic or self.speaking or (not self.resting and time.monotonic()<self.action_until):
             self.head_pat.reset()
             return
-        if self.head_pat.move(e.x,e.y,time.monotonic()):
+        if self.head_pat.move(e.x*100/self.pet_percent,e.y*100/self.pet_percent,time.monotonic()):
             self.end_rest()
             self.animate("pat",True)
 
@@ -1154,33 +1254,42 @@ class App:
             if mode!=self.actor_mode:
                 self.load_action(mode)
                 self.actor_mode=mode;self.action_frame_start=time.monotonic()
+                if self.hd_image:self.hd_image.close()
+                self.hd_image=None;self.hd_name=None;self.hd_photo=None
             frames=self.actor_frames.get(mode) or self.actor_frames["idle"]
             from bisect import bisect_right
             ends=self.actor_timing.get(mode) or self.actor_timing["idle"]
             idx=bisect_right(ends,(time.monotonic()-self.action_frame_start)%ends[-1])
-            c.create_image(135,133,image=frames[idx],tags="art")
+            if self.pet_percent==100:
+                photo=frames[idx];cy=133
+                if self.hd_image:self.hd_image.close()
+                self.hd_image=None;self.hd_name=None;self.hd_photo=None
+            else:
+                photo=self.scaled_frame(mode,idx,time.monotonic()-self.action_frame_start)
+                cy=130
+            c.create_image(self.scaled(135),self.scaled(cy),image=photo,tags="art")
             self.draw_bubble()
             self.root.after(55,self.draw_pet);return
         # Always use the approved character even if animation decoding fails.
         try:
             if not getattr(self,"fallback_photo",None):
                 with Image.open(Path(__file__).parent/"assets"/"idle-static.png") as im:
-                    self.fallback_photo=ImageTk.PhotoImage(desktop_frame(im,color_key=win.WINDOWS))
-            c.create_image(135,133,image=self.fallback_photo,tags="art")
+                    self.fallback_photo=ImageTk.PhotoImage(desktop_frame(im.resize((self.scaled(264),self.scaled(168))),color_key=win.WINDOWS))
+            c.create_image(self.scaled(135),self.scaled(133),image=self.fallback_photo,tags="art")
         except Exception:
-            c.create_text(135,130,text="暖汐 · 素材缺失",fill=INK,tags="art")
+            c.create_text(self.scaled(135),self.scaled(130),text="暖汐 · 素材缺失",fill=INK,tags="art")
         self.draw_bubble()
         self.root.after(100,self.draw_pet)
 
     def draw_bubble(self):
         if not self.bubble:return
         page=self.bubble_pages.at(time.monotonic()-self.bubble_start)
-        self.cv.create_rectangle(13,5,257,58,fill=BG,outline="#5F9CB5",width=2,tags="art")
-        self.cv.create_text(135,31,text=page,justify="center",fill=INK,font=self.bubble_font,tags="art")
+        self.cv.create_rectangle(*(self.scaled(v) for v in (13,5,257,58)),fill=BG,outline="#5F9CB5",width=self.scaled(2),tags="art")
+        self.cv.create_text(self.scaled(135),self.scaled(31),text=page,justify="center",fill=INK,font=self.bubble_font,tags="art")
 
     def bubble_say(self,text,public=False):
         self.bubble=reactions.clean_caption(text);self.bubble_public=public
-        self.bubble_pages=reactions.Pages(self.bubble,self.bubble_font.measure)
+        self.bubble_pages=reactions.Pages(self.bubble,self.line_width)
         self.bubble_start=time.monotonic()
         self.bubble_until=self.bubble_start+max(16,self.bubble_pages.duration)
     def add_log(self,who,text,tag):
@@ -1706,6 +1815,9 @@ class App:
                     self.show_reply(reply,public=publish,interactive=bool(usertext),
                                     explicit=bool(usertext and self.plan_job==self.job_id and self.speech_ui.plan_action()))
     def close(self):
+        if self.zoom_pending:
+            self.root.after_cancel(self.zoom_pending);self.save_size()
+        if self.hd_image:self.hd_image.close()
         self.seven.close()
         self.warm_cancel.set();self.meter.close()
         self.closed=True;self.stop_watch();self.hotkeys.stop();self.recorder.cancel();self.stop_audio();self.local_runtime.close()
