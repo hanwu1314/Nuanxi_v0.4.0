@@ -74,6 +74,28 @@ class TransportTests(unittest.TestCase):
             self.addCleanup(p.stop)
             setattr(self, name.split(".")[-1], p.start())
 
+    def test_windows_system_proxy(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch("urllib.request.getproxies",return_value={"https":"http://127.0.0.1:8123"}), \
+                patch("urllib.request.proxy_bypass",return_value=False) as bypass:
+            bt._connect_flash(FLASH)
+            kwargs=self.create_connection.call_args.kwargs
+            self.assertEqual((kwargs["http_proxy_host"],kwargs["http_proxy_port"]),("127.0.0.1",8123))
+            bypass.return_value=True
+            self.assertEqual(bt._system_proxy("example.test"),{})
+            bypass.return_value=False
+            os.environ["HTTPS_PROXY"]="http://localhost:9001"
+            self.assertEqual(bt._system_proxy("example.test"),{})
+            self.create_connection.assert_called_once()
+
+    def test_timeout_phase_and_redaction(self):
+        self.create_connection.side_effect=TimeoutError(FLASH.key)
+        with self.assertRaisesRegex(bt.SpeechError,"实时连接超时") as err:
+            bt.speak(FLASH,"测试",self.cancel)
+        self.assertNotIn(FLASH.key,str(err.exception))
+        self.create_connection.assert_called_once()
+        self.assertIn("音频读取超时",str(bt._transport_error(TimeoutError(),"音频读取")))
+
     def test_flash_playback_starts_before_final_event(self):
         def frames():
             yield {"event":"task-started"}
