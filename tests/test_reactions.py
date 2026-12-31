@@ -1,0 +1,48 @@
+import json
+import unittest
+from unittest.mock import patch
+import reactions
+from core import Api, Config
+from livestream import Stage
+
+
+class ReactionTests(unittest.TestCase):
+    def reply(self, text, **kwargs):
+        api = Api(Config("http://localhost", "", "test", "", auto_actions=True))
+        with patch.object(api, "request", return_value={"choices":[{"message":{"content":text}}]}) as request:
+            reply = api.chat([], "hi", **kwargs)
+            self.assertIn("[[mood:", request.call_args.args[1]["messages"][0]["content"])
+            return reply
+
+    def test_tag_not_serialized(self):
+        reply = self.reply("哈哈 [[mood:shy]]")
+        self.assertEqual(reactions.choose(reply), "shy")
+        self.assertEqual(json.loads(json.dumps(reply)), "哈哈")
+        self.assertEqual(self.reply("SILENCE [[mood:shy]]", public=True), "")
+
+    def test_fallback_and_validation(self):
+        self.assertEqual(reactions.choose(self.reply("哈哈 [[mood:unknown]]")), "laugh")
+        self.assertEqual(reactions.choose(self.reply("你好 [[mood:talk]]")), "")
+        self.assertEqual(reactions.choose(self.reply("好呀")), "")
+
+    def test_ambient(self):
+        previous = None
+        for _ in range(100):
+            mode = reactions.ambient(previous)
+            self.assertNotEqual(mode, previous)
+            self.assertTrue(30 <= reactions.delay() <= 120)
+            previous = mode
+
+    def test_stage(self):
+        stage = Stage()
+        caption = "测试" * 30
+        stage.set("talk", caption, seconds=15)
+        stage.react("shy", 3.2, caption)
+        self.assertEqual(stage.snapshot()["mode"], "shy")
+        import time
+        with patch("livestream.time.monotonic", return_value=time.monotonic()+4):
+            self.assertEqual(stage.snapshot()["mode"], "idle")
+            self.assertEqual(stage.snapshot()["caption"], caption)
+        stage.set("happy")
+        stage.react("shy", 3.2, caption)
+        self.assertEqual(stage.snapshot()["mode"], "happy")

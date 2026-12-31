@@ -8,7 +8,8 @@ import json, threading, time, hmac, hashlib, uuid, urllib.request, urllib.parse,
 from core import NoRedirect
 
 ROOT=Path(__file__).resolve().parent
-STATES={"idle","think","talk","happy","surprise","sleep"}
+from reactions import ACTIONS
+STATES=set(ACTIONS.values())
 BILI="https://live-open.biliapi.com"
 MAX_PACKET=4*1024*1024
 
@@ -41,10 +42,12 @@ class PublicQueue:
 class Stage:
     def __init__(self):
         self._voice=None
+        self._reaction=None
         self._lock=threading.Lock();self._state={"mode":"idle","caption":"","speaker":"","expires":0,"character":False};self.server=None
     def set(self,mode="idle",caption="",speaker="",seconds=12,character=None):
         with self._lock:
             self._voice=None
+            self._reaction=None
             self._talk_end=time.monotonic()+max(1.5,min(6,len(caption)/8))
             self._state={"mode":mode if mode in STATES else "idle","caption":str(caption)[:180],"speaker":str(speaker)[:30],"expires":time.monotonic()+seconds if seconds else 0,"character":self._state["character"] if character is None else bool(character)}
     def bind_voice(self,caption,token):
@@ -52,10 +55,17 @@ class Stage:
             if self._state["mode"]=="talk" and self._state["caption"]==caption[:180]:
                 self._voice=token
 
+    def react(self,mode=None,seconds=0,caption=None):
+        with self._lock:
+            if caption is not None and self._state["caption"]!=caption[:180]:return
+            if caption is not None:self._talk_end=0
+            self._reaction=(mode,time.monotonic()+seconds) if mode in STATES else None
+
     def snapshot(self):
         with self._lock:
             s=dict(self._state)
             talking=False
+            reaction=self._reaction
             voice=self._voice
             if s["mode"]=="talk" and s["caption"]:
                 talking=self._voice.active() if self._voice is not None else time.monotonic()<self._talk_end
@@ -63,6 +73,7 @@ class Stage:
         if s["expires"] and time.monotonic()>s["expires"]:
             s.update(caption="",speaker="")
             if not talking or voice is None:s["mode"]="idle"
+        if reaction and time.monotonic()<reaction[1]:s["mode"]=reaction[0]
         s.pop("expires",None);return s
     def start(self,port=8765):
         if self.server:return self.url
@@ -76,7 +87,7 @@ class Stage:
                     data=(ROOT/"stage.html").read_bytes();typ="text/html; charset=utf-8"
                 elif self.path=="/assets/idle-preview.png":
                     data=(ROOT/"assets"/"idle-static.png").read_bytes();typ="image/png"
-                elif self.path in ["/assets/"+n+".webm" for n in ("idle","think","talk","happy","surprise","sleep")]:
+                elif self.path in ["/assets/"+n+".webm" for n in STATES]:
                     data=(ROOT/self.path.lstrip("/")).read_bytes();typ="video/webm"
                 else:self.send_error(404);return
                 self.send_response(200);self.send_header("Content-Type",typ);self.send_header("Content-Length",str(len(data)))

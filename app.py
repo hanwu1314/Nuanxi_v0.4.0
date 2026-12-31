@@ -2,6 +2,7 @@ import os, sys, math, json, time, threading, queue, webbrowser
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import reactions
 import bailian_tts as bt
 from speech_ui import SpeechSettings, DEFAULTS as SPEECH_DEFAULTS
 from standalone_voice import (StandaloneVoice, VoiceConfig, find_python, find_tts_model,
@@ -92,6 +93,10 @@ class App:
         self.public_pending=False;self.live_status=None;self.actor_frames={};self.actor_timing={}
         self.q_character=False;self.public_speaking=False;self.private_stage_active=False
         self.action_mode="idle";self.action_until=0;self.action_frame_start=0; self.actor_mode=""
+        self.next_idle=time.monotonic()+reactions.delay()
+        self.previous_idle=None;self.pending_expression=None
+        self.auto_actions=tk.BooleanVar(value=self.settings.get("auto_actions",True))
+        self.idle_actions=tk.BooleanVar(value=self.settings.get("idle_actions",True))
         self.seven=SevenChat(self)
         self.init_ui()
         self.seven.start()
@@ -106,7 +111,7 @@ class App:
     def load_settings(self):
         default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"off","asr_backend_version":2,"stage_private_voice":False,"local_python":"","direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
         default.update(SPEECH_DEFAULTS)
-        default.update(voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
+        default.update(auto_actions=True,idle_actions=True,voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
         try:
             stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
             default.update({k:v for k,v in stored.items() if k in default})
@@ -138,6 +143,7 @@ class App:
         self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":self.interval_value(),"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":2,"stage_private_voice":self.stage_private_voice.get(),"local_python":self.local_python.get().strip(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
         self.settings["chat_profiles"]=chat_profiles(previous,self.settings)
         self.settings.update(speech_settings)
+        self.settings.update(auto_actions=self.auto_actions.get(),idle_actions=self.idle_actions.get())
         self.settings["hotkeys"]=dict(self.bindings)
         self.local_runtime.set_idle(self.read_idle())
         saved=self.write_settings()
@@ -298,11 +304,14 @@ class App:
         row=ttk.Frame(chat);row.grid(row=7,column=0,sticky="ew",pady=(4,0))
         ttk.Label(row,text="动作：").pack(side="left")
         self.action_label=tk.StringVar(value="庆祝")
-        ttk.Combobox(row,textvariable=self.action_label,state="readonly",values=("待机","聊天","庆祝","受惊","思考","打瞌睡"),width=13).pack(side="left",padx=4)
+        ttk.Combobox(row,textvariable=self.action_label,state="readonly",values=tuple(reactions.ACTIONS),width=13).pack(side="left",padx=4)
         ttk.Button(row,text="朗读上一条",command=lambda:self.speech_ui.read_command("/朗读")).pack(side="right")
         ttk.Button(row,text="播放动作",command=self.preview_action).pack(side="left",padx=4)
         ttk.Label(chat,textvariable=self.memory_notice,style="Muted.TLabel",wraplength=530).grid(
             row=8,column=0,sticky="w",pady=(5,0))
+        actions=ttk.Frame(chat);actions.grid(row=9,column=0,sticky="w")
+        ttk.Checkbutton(actions,text="回复自动选动作",variable=self.auto_actions).pack(side="left")
+        ttk.Checkbutton(actions,text="随机待机动作（30–120 秒）",variable=self.idle_actions).pack(side="left",padx=8)
         self.add_log("暖汐","嗨！我是暖汐，给我接好 AI 接口，我就能陪你聊游戏啦。","pet")
         ttk.Checkbutton(game,text="允许七日杀聊天（本次运行）",variable=self.seven.enabled,command=self.seven.toggle).pack(anchor="w")
         ttk.Label(game,textvariable=self.seven.info,wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(2,5))
@@ -693,7 +702,7 @@ class App:
         if self.character_var.get():
             if not self.actor_frames:
                 try:
-                    for name in ("idle","think","talk","happy","surprise","sleep"):
+                    for name in reactions.ACTIONS.values():
                         with Image.open(Path(__file__).parent/"assets"/"desktop"/(name+".png")) as im:
                             frames=[];ends=[];end=0
                             for f in ImageSequence.Iterator(im):
@@ -708,7 +717,7 @@ class App:
     def preview_action(self):
         if self.busy or self.speaking or self.mic:
             self.status.set("请先结束对话，再播放动作。");return
-        mapping={"待机":"idle","聊天":"talk","庆祝":"happy","受惊":"surprise","思考":"think","打瞌睡":"sleep"}
+        mapping=reactions.ACTIONS
         mode=mapping.get(self.action_label.get(),"idle")
         self.action_mode=mode;self.action_until=time.monotonic()+6;self.actor_mode=""
         self.stage_update(mode,seconds=6)
@@ -908,7 +917,7 @@ class App:
         try: return max(15,min(300,int(self.interval.get())))
         except ValueError:return 30
     def snapshot_config(self):
-        return Config(self.endpoint.get().strip(),self.key.get().strip(),self.model.get().strip(),self.stt_model.get().strip(),self.openai_style.get()).checked()
+        return Config(self.endpoint.get().strip(),self.key.get().strip(),self.model.get().strip(),self.stt_model.get().strip(),self.openai_style.get(),auto_actions=self.auto_actions.get()).checked()
     def toggle_demo(self):
         self.stop_watch();self.stop_live();self.demo=not self.demo;self.speech_ui.update_send()
         self.status.set("离线模拟已开启（不联网、不识别图像）" if self.demo else "离线模拟已关闭")
@@ -968,9 +977,23 @@ class App:
         self.root.clipboard_clear();self.root.clipboard_append(self.status.get())
     def open_panel(self):
         self.panel.deiconify();self.panel.lift();win.exclude_from_capture(self.panel.winfo_id(),self.protect_capture.get())
+    def animate(self,mode,share=False,caption=None):
+        self.actor_mode="";self.action_mode=mode
+        self.action_until=time.monotonic()+3.2
+        self.next_idle=self.action_until+reactions.delay()
+        if share:self.stage.react(mode,3.2,caption)
+
+    def idle_tick(self,now):
+        if now<self.next_idle:return
+        self.next_idle=now+reactions.delay()
+        if (not self.idle_actions.get() or self.busy or self.speaking or self.mic
+                or self.quick_open or now<self.action_until or self.drag_origin):return
+        self.previous_idle=reactions.ambient(self.previous_idle)
+        self.animate(self.previous_idle,True)
+
     def pet_mode(self):
         if self.speaking:return "talk" if self.local_speech_cancel.active() else "idle"
-        if self.busy:return "think"
+        if self.busy:return "peek" if self.job_kind=="capture" and self.auto_actions.get() else "think"
         return self.action_mode if time.monotonic()<self.action_until else "idle"
 
     def draw_pet(self):
@@ -1083,6 +1106,7 @@ class App:
         self.begin_capture(False)
     def begin_job(self,kind,seconds):
         self.reply_entry=None
+        self.action_until=0;self.stage.react();self.pending_expression=None
         self.job_id+=1;self.job_kind=kind;self.job_deadline=time.monotonic()+seconds;self.busy=True
         return self.job_id
     def job_event(self,jid,kind,payload):
@@ -1114,6 +1138,7 @@ class App:
         if self.closed:return
         self.refresh_memory_notice()
         now=time.monotonic()
+        self.idle_tick(now)
         if self.busy and self.job_deadline and now>=self.job_deadline:
             self.cancel_current("本次请求等待超时，已恢复可输入状态；请重试或检查接口。")
         if self.bubble_until and now>self.bubble_until:self.bubble="";self.bubble_until=0
@@ -1324,6 +1349,7 @@ class App:
         threading.Thread(target=work,daemon=True).start()
 
     def stop_audio(self):
+        self.pending_expression=None
         self.local_speech_cancel.set()
         if self.speech_ui.status.get().startswith("正在"):
             self.speech_ui.status.set("已停止本机朗读。")
@@ -1337,6 +1363,16 @@ class App:
         self.add_log("暖汐",reply,"pet"); self.bubble_say(reply,public); self.last_spoke=time.monotonic()
         self.action_mode="talk";self.action_until=time.monotonic()+max(1.5,min(6,len(reply)/8))
         if interactive and not public:self.speech_ui.last=reply
+        self.next_idle=self.action_until+reactions.delay()
+        mood=reactions.choose(reply) if self.auto_actions.get() else ""
+        shared=public or (interactive and self.private_stage_active and self.share_private.get())
+        sid=self.speech_id
+        self.maybe_read(reply,public,interactive,explicit)
+        if mood:
+            if self.speech_id!=sid:self.pending_expression=(mood,shared,reply)
+            elif not self.speaking:self.animate(mood,shared,reply)
+
+    def maybe_read(self,reply,public,interactive,explicit):
         if self.skip_speech_job==self.job_id:return
         if not self.voice.get() or not win.WINDOWS:return
         if not public and self.stage.server is not None and not self.stage_private_voice.get():return
@@ -1358,6 +1394,7 @@ class App:
         except ValueError as e:
             self.speech_ui.status.set(str(e))
             self.status.set(str(e));self.add_log("语音",str(e),"notice");return
+        self.pending_expression=None
         self.public_speaking=public
         self.speaking=True;self.speech_id+=1;sid=self.speech_id
         cancel=Playback();self.local_speech_cancel=cancel;self.local_speech_active=bool(cfg)
@@ -1425,6 +1462,7 @@ class App:
                 if self.voice_panel:self.direct_status.set(payload)
             elif kind=="voice_error":
                 sid,msg,preview=payload
+                if sid==self.speech_id:self.pending_expression=None
                 if sid==self.speech_id:
                     self.speech_ui.status.set(msg)
                     self.status.set(msg);self.add_log("语音",msg,"notice")
@@ -1432,6 +1470,8 @@ class App:
             elif kind=="spoken":
                 if payload!=self.speech_id:continue
                 self.speaking=False;self.local_speech_active=False
+                pending=self.pending_expression;self.pending_expression=None
+                if pending and self.auto_actions.get() and not self.busy:self.animate(*pending)
                 if self.public_speaking:self.public_speaking=False
             elif kind=="bili_status":
                 src,msg=payload

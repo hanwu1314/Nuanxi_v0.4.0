@@ -2,8 +2,8 @@
 from pathlib import Path
 from sys import exit
 root=Path(__file__).resolve().parent
-required=['app.py','launcher.py','core.py','audio.py','platform_win.py','hotkeys.py','livestream.py','stage.html','bailian_tts.py','speech_ui.py','voice_memory.py','seven_chat.py','standalone_voice.py','voice_worker.py','secret_store.py','memory_store.py','memory_ui.py','assets/idle-static.png','requirements.txt']
-for mode in ['idle','think','talk','happy','surprise','sleep']:
+required=['reactions.py','app.py','launcher.py','core.py','audio.py','platform_win.py','hotkeys.py','livestream.py','stage.html','bailian_tts.py','speech_ui.py','voice_memory.py','seven_chat.py','standalone_voice.py','voice_worker.py','secret_store.py','memory_store.py','memory_ui.py','assets/idle-static.png','requirements.txt']
+for mode in ['idle','think','talk','happy','surprise','sleep','boba','hair','shy','angry','laugh','deadpan','peek','popcorn']:
     required.extend([f'assets/{mode}.webm',f'assets/desktop/{mode}.png'])
 missing=[name for name in required if not (root/name).is_file() or (root/name).stat().st_size==0]
 if missing:
