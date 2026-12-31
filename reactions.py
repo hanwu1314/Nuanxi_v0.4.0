@@ -7,13 +7,17 @@ ACTIONS = {"待机":"idle", "聊天":"talk", "庆祝":"happy", "受惊":"surpris
            "害羞":"shy", "生气":"angry", "大笑":"laugh", "无语":"deadpan",
            "探头偷看":"peek", "吃爆米花":"popcorn",
            "挥手问好":"wave", "双手比心":"heart", "伸懒腰":"stretch", "翻书":"read",
-           "玩掌机":"console", "拍照":"photo", "彩球应援":"cheer", "唱歌":"sing"}
-EXPRESSIONS = set(ACTIONS.values()) - {"idle", "talk"}
+           "玩掌机":"console", "拍照":"photo", "彩球应援":"cheer", "唱歌":"sing",
+           "认真倾听":"listen", "点头":"nod", "摇头":"shake", "歪头疑惑":"puzzled"}
+EXPRESSIONS = set(ACTIONS.values()) - {"idle", "talk", "listen"}
 PROMPT = ("回答末尾可附加一个符合语气的动作标记，例如 [[mood:shy]]。"
           "平常回答或 SILENCE 不加。可选动作 " +
           "、".join(k+"="+v for k,v in ACTIONS.items() if v in EXPRESSIONS))
 TAG = re.compile(r"\[\[mood\s*[:：]\s*([^\]]*)\]\]", re.I)
-RULES = (("heart","比心|比个心|爱你哟|爱你呀"), ("cheer","加油|冲鸭|冲呀|为你打气"),
+RULES = (("puzzled", "没听懂|没听清|什么意思[呀呢啊？?]|你是说[？?]|^咦[，？?]"),
+         ("shake", "我不同意|不赞成|不建议|不是这样|不可以|不太对|^不行"),
+         ("nod", "我同意|说得对|没错|^嗯嗯|^好的[呀啊，。！～]|^对呀"),
+         ("heart","比心|比个心|爱你哟|爱你呀"), ("cheer","加油|冲鸭|冲呀|为你打气"),
          ("wave","你好呀|嗨[！～，]|早上好|拜拜|明天见|欢迎回来"),
          ("stretch","伸个?懒腰|活动一下筋骨"), ("read","翻书|看书|读书|翻一页"),
          ("console","掌机|开一局|一起开黑"), ("photo","合影|拍张照|拍照留念"),

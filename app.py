@@ -1036,6 +1036,7 @@ class App:
         self.animate(self.previous_idle,True)
 
     def pet_mode(self):
+        if self.mic:return "listen"
         if self.speaking:return "talk" if self.local_speech_cancel.active() else "idle"
         if self.busy:return "peek" if self.job_kind=="capture" and self.auto_actions.get() else "think"
         return self.action_mode if time.monotonic()<self.action_until else "idle"
@@ -1370,6 +1371,7 @@ class App:
             self.recorder.start()
         except ValueError as e:self.status.set(str(e));self.open_panel();self.nb.select(2);return
         except Exception:self.status.set("无法打开麦克风，请检查设备和 Windows 麦克风权限。");return
+        self.action_until=0
         self.mic_private=self.memory_private()
         self.mic=True;self.miclabel.set("● 停止并发送");self.status.set("正在录音（最多 30 秒）；再次按快捷键停止。")
         self.bubble_say("我在听……")

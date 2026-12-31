@@ -33,6 +33,13 @@ class ReactionTests(unittest.TestCase):
             self.assertEqual(reactions.choose(text), mode)
             self.assertEqual(reactions.choose(self.reply("好呀 [[mood:"+mode+"]]")), mode)
 
+    def test_conversation_gestures(self):
+        for text, mode in (("你说得对！","nod"),("我不同意","shake"),("咦？","puzzled")):
+            self.assertEqual(reactions.choose(text), mode)
+            self.assertEqual(reactions.choose(self.reply("好 [[mood:"+mode+"]]")), mode)
+        self.assertNotIn("listen", reactions.EXPRESSIONS)
+        self.assertEqual(reactions.choose(self.reply("好 [[mood:listen]]")), "")
+
     def test_ambient(self):
         previous = None
         for _ in range(100):
