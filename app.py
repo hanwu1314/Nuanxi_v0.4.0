@@ -2,6 +2,7 @@ import os, sys, math, json, time, threading, queue, webbrowser
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import random
 import reactions
 import bailian_tts as bt
 from speech_ui import SpeechSettings, DEFAULTS as SPEECH_DEFAULTS
@@ -80,13 +81,13 @@ class App:
         self.meter=VoiceMemory();self.warm_cancel=threading.Event();self.warm_error=""
         self.key_panel=None;self.key_pending=False
         self.history=[]; self.targets=[]; self.target=None; self.watching=False
-        self.watch_epoch=0; self.watch_count=0; self.approved_capture=None; self.last_thumb=None; self.last_scan=0
+        self.watch_epoch=0; self.watch_count=0; self.approved_capture=None; self.last_thumb=None; self.next_scan=0
         self.busy=False; self.speaking=False; self.mic=False; self.closed=False
         self.plan_job=None;self.skip_speech_job=None
         self.job_id=0; self.private_job_id=None; self.job_kind=""; self.job_deadline=0; self.speech_id=0
         self.quick_open=False;self.quick_previous=None;self.quick_popup=None
         self.look_permission=None;self.look_prompt=False
-        self.after_once=None; self.watch_seconds=30; self.last_spoke=0
+        self.after_once=None; self.watch_range=(30,60); self.last_spoke=0
         self.settings=self.load_settings(); self.memory=MemoryStore(SETTING_PATH.parent/"memory.json"); self.frame=0; self.bubble="点我，陪你打游戏！"
         self.bubble_until=0; self.bubble_public=False; self.drag_origin=None
         self.stage=Stage(); self.public=PublicQueue();self.bili=None;self.live_epoch=0;self.live_active=False
@@ -111,7 +112,7 @@ class App:
     def load_settings(self):
         default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"off","asr_backend_version":2,"stage_private_voice":False,"local_python":"","direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
         default.update(SPEECH_DEFAULTS)
-        default.update(auto_actions=True,idle_actions=True,voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
+        default.update(interval_max=None,auto_actions=True,idle_actions=True,voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
         try:
             stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
             default.update({k:v for k,v in stored.items() if k in default})
@@ -122,6 +123,12 @@ class App:
                 default["tts_backend"]="system"
             default["flash_background"]=default["flash_background"] is True
         except (OSError,ValueError,AttributeError): pass
+        try:
+            low=max(15,min(299,int(default["interval"])))
+            high=int(default["interval_max"] or min(300,low*2))
+            if not low<high<=300:raise ValueError
+        except (ValueError,TypeError,OverflowError):low,high=30,60
+        default.update(interval=low,interval_max=high)
         default["chat_profiles"]=chat_profiles(default["chat_profiles"],default)
         try:default["voice_idle"]=check_idle(int(default["voice_idle"]))
         except (TypeError,ValueError):default["voice_idle"]=BALANCED
@@ -130,7 +137,7 @@ class App:
         return default
 
     def save_settings(self):
-        try:self.read_idle();speech_settings=self.speech_ui.settings()
+        try:self.read_idle();speech_settings=self.speech_ui.settings();bounds=self.watch_bounds()
         except ValueError as e:
             self.status.set(str(e))
             if self.voice_panel:self.direct_status.set(str(e))
@@ -140,13 +147,14 @@ class App:
             self.status.set("设置未保存。请填写有效接口根地址，不要在地址中包含凭据或查询参数。")
             return False
         previous=self.settings.get("chat_profiles")
-        self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":self.interval_value(),"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":2,"stage_private_voice":self.stage_private_voice.get(),"local_python":self.local_python.get().strip(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
+        self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":bounds[0],"interval_max":bounds[1],"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":2,"stage_private_voice":self.stage_private_voice.get(),"local_python":self.local_python.get().strip(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
         self.settings["chat_profiles"]=chat_profiles(previous,self.settings)
         self.settings.update(speech_settings)
         self.settings.update(auto_actions=self.auto_actions.get(),idle_actions=self.idle_actions.get())
         self.settings["hotkeys"]=dict(self.bindings)
         self.local_runtime.set_idle(self.read_idle())
         saved=self.write_settings()
+        if saved:self.apply_bounds(bounds)
         if self.voice_panel:self.direct_status.set("设置已保存。" if saved else "写入失败，仅本次会话有效。")
         return saved
 
@@ -241,6 +249,7 @@ class App:
         self.key_hint=tk.StringVar()
         self.quick_label=tk.StringVar()
         self.refresh_key_labels()
+        self.interval_max=tk.StringVar(value=str(self.settings["interval_max"]))
         self.interval=tk.StringVar(value=str(self.settings["interval"]))
         self.openai_style=tk.BooleanVar(value=bool(self.settings["openai_style"]))
         self.voice=tk.BooleanVar(value=bool(self.settings["voice"]))
@@ -322,8 +331,12 @@ class App:
         self.combo.bind("<<ComboboxSelected>>",self.target_changed)
         ttk.Button(game,text="刷新窗口列表",command=self.refresh_windows).pack(anchor="w",pady=8)
         timer=ttk.Frame(game);timer.pack(fill="x",pady=(4,4))
-        ttk.Label(timer,text="观察间隔（15–300 秒）：").pack(side="left")
+        ttk.Label(timer,text="随机观察间隔").pack(side="left")
         ttk.Entry(timer,textvariable=self.interval,width=6).pack(side="left",padx=4)
+        ttk.Label(timer,text="至").pack(side="left")
+        ttk.Entry(timer,textvariable=self.interval_max,width=6).pack(side="left",padx=4)
+        ttk.Label(timer,text="秒（15–300）").pack(side="left")
+        ttk.Button(timer,text="保存间隔",command=self.save_bounds).pack(side="left",padx=6)
         ttk.Label(game,text="仅在画面有明显变化时请求模型；最多 60 次 / 每次开关会话。模型判断不值得评论时保持安静。",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(4,10))
         ttk.Button(game,textvariable=self.watchlabel,style="Accent.TButton",command=self.toggle_watch).pack(fill="x",pady=5)
         ttk.Button(game,textvariable=self.look_label,command=self.once).pack(fill="x",pady=5)
@@ -913,9 +926,27 @@ class App:
     def official_openai_preset(self):
         self.set_preset("openai")
 
-    def interval_value(self):
-        try: return max(15,min(300,int(self.interval.get())))
-        except ValueError:return 30
+    def watch_bounds(self):
+        try:
+            low,high=int(self.interval.get()),int(self.interval_max.get())
+            if 15<=low<high<=300:return low,high
+        except ValueError:pass
+        raise ValueError("请填写 15–300 秒内的两个整数，最短间隔要小于最长间隔。")
+
+    def schedule_scan(self):
+        self.next_scan=time.monotonic()+random.randint(*self.watch_range)
+
+    def apply_bounds(self,bounds):
+        if self.watch_range!=bounds:
+            self.watch_range=bounds
+            if self.watching:self.schedule_scan()
+
+    def save_bounds(self):
+        try:bounds=self.watch_bounds()
+        except ValueError as e:self.status.set(str(e));return
+        self.settings.update(interval=bounds[0],interval_max=bounds[1])
+        self.apply_bounds(bounds)
+        self.status.set("随机观察间隔已保存。" if self.write_settings() else "间隔已生效，写入失败，仅本次运行有效。")
     def snapshot_config(self):
         return Config(self.endpoint.get().strip(),self.key.get().strip(),self.model.get().strip(),self.stt_model.get().strip(),self.openai_style.get(),auto_actions=self.auto_actions.get()).checked()
     def toggle_demo(self):
@@ -1054,14 +1085,19 @@ class App:
         return c
     def toggle_watch(self):
         if self.watching:self.stop_watch();return
+        if self.after_once is not None:
+            self.status.set("请等待单次查看完成，或先取消待截图。");return
+        try:bounds=self.watch_bounds()
+        except ValueError as e:self.status.set(str(e));return
         approved=self.consent()
         if not approved:return
         self.approved_capture=approved
-        self.watching=True;self.watch_epoch+=1;self.watch_count=0;self.last_thumb=None;self.last_scan=0
+        self.watching=True;self.watch_epoch+=1;self.watch_count=0;self.last_thumb=None
+        self.watch_range=bounds;self.schedule_scan()
         self.watchlabel.set("暂停自动陪看");self.status.set("已启用；切回已选游戏才开始观察。");self.panel.withdraw()
     def stop_watch(self):
         self.look_permission=None
-        self.watching=False;self.approved_capture=None;self.watch_epoch+=1;self.watchlabel.set("开启自动陪看")
+        self.watching=False;self.next_scan=0;self.approved_capture=None;self.watch_epoch+=1;self.watchlabel.set("开启自动陪看")
         if self.after_once is not None:
             self.root.after_cancel(self.after_once);self.after_once=None
         self.status.set("已停止画面采集；已提交的网络请求无法撤回。")
@@ -1079,7 +1115,7 @@ class App:
             if not win.is_target_foreground(self.target):
                 self.status.set("未截图，请先切回已选游戏窗口。");return
             self.approved_capture=c if not self.watching else self.approved_capture
-            self.last_scan=time.monotonic()
+            if self.watching:self.schedule_scan()
             self.begin_capture(False)
             return
         self.open_panel();self.nb.select(1)
@@ -1142,13 +1178,14 @@ class App:
         if self.busy and self.job_deadline and now>=self.job_deadline:
             self.cancel_current("本次请求等待超时，已恢复可输入状态；请重试或检查接口。")
         if self.bubble_until and now>self.bubble_until:self.bubble="";self.bubble_until=0
-        self.statusline.set(("画面 ON "+str(self.watch_count)+"/60" if self.watching else "画面 OFF")+"   |   "+("录音 ON" if self.mic else "麦克风 OFF")+("   |   离线模拟" if self.demo else ""))
+        self.statusline.set((f"画面 ON {self.watch_count}/60 · {max(0,math.ceil(now-self.next_scan))} 秒" if self.watching else "画面 OFF")+"   |   "+("录音 ON" if self.mic else "麦克风 OFF")+("   |   离线模拟" if self.demo else ""))
         if self.mic and now-self.recorder.started>=30:self.toggle_mic()
-        if self.watching and not self.busy and not self.mic and not self.speaking and not self.quick_open and now-self.last_scan>=self.interval_value():
-            self.last_scan=now
+        if self.watching and not self.busy and not self.mic and not self.speaking and not self.quick_open and now>=self.next_scan:
             if self.watch_count>=60:self.stop_watch();self.status.set("已达每次陪看 60 次请求上限。")
-            elif win.is_target_foreground(self.target):self.begin_capture(True)
-            else:self.status.set("已暂停：选中游戏不在前台。")
+            else:
+                self.schedule_scan()
+                if win.is_target_foreground(self.target):self.begin_capture(True)
+                else:self.status.set("已暂停：选中游戏不在前台。")
         self.live_tick()
         self.root.after(500,self.tick)
 
