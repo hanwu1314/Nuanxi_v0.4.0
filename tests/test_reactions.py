@@ -49,6 +49,13 @@ class ReactionTests(unittest.TestCase):
         for x,y,t in [(140,96,1),(108,96,1.1),(145,96,3),(111,96,3.2),(114,151,3.3),(141,96,3.4)]:
             self.assertFalse(pat.move(x,y,t))
 
+    def test_rest_actions(self):
+        for text, mode in (("我好委屈","hurt"), ("呜呜呜","cry"), ("我在发呆","dream"),
+                           ("打个哈欠","yawn"), ("我睡啦","nap"), ("我醒啦","wake")):
+            self.assertEqual(reactions.choose(text),mode)
+            self.assertEqual(reactions.choose(self.reply("嗯 [[mood:"+mode+"]]")),mode)
+        self.assertEqual(reactions.choose("别哭啦，你受委屈了"), "")
+
     def test_ambient(self):
         previous = None
         for _ in range(100):

@@ -9,14 +9,20 @@ ACTIONS = {"待机":"idle", "聊天":"talk", "庆祝":"happy", "受惊":"surpris
            "挥手问好":"wave", "双手比心":"heart", "伸懒腰":"stretch", "翻书":"read",
            "玩掌机":"console", "拍照":"photo", "彩球应援":"cheer", "唱歌":"sing",
            "认真倾听":"listen", "点头":"nod", "摇头":"shake", "歪头疑惑":"puzzled",
-           "摸头":"pat", "被抓起":"lift", "拖动挣扎":"wiggle", "松手落地":"land"}
+           "摸头":"pat", "被抓起":"lift", "拖动挣扎":"wiggle", "松手落地":"land",
+           "委屈":"hurt", "哭泣":"cry", "发呆":"dream", "打哈欠":"yawn",
+           "睡觉":"nap", "醒来":"wake"}
 MOUSE_ACTIONS = {"pat", "lift", "wiggle", "land"}
 EXPRESSIONS = set(ACTIONS.values()) - {"idle", "talk", "listen"} - MOUSE_ACTIONS
 PROMPT = ("回答末尾可附加一个符合语气的动作标记，例如 [[mood:shy]]。"
           "平常回答或 SILENCE 不加。可选动作 " +
           "、".join(k+"="+v for k,v in ACTIONS.items() if v in EXPRESSIONS))
 TAG = re.compile(r"\[\[mood\s*[:：]\s*([^\]]*)\]\]", re.I)
-RULES = (("puzzled", "没听懂|没听清|什么意思[呀呢啊？?]|你是说[？?]|^咦[，？?]"),
+RULES = (("cry", "呜呜呜|我都哭了|我忍不住哭|我好想哭"),
+         ("hurt", "我好委屈|我有点委屈|汐汐委屈|我委屈巴巴"),
+         ("dream", "我在发呆|发会儿呆|我走神了"), ("yawn", "打个?哈欠|哈欠～"),
+         ("nap", "我先睡|我去睡|我眯一会|我睡啦"), ("wake", "我醒啦|我睡醒了|刚睡醒"),
+         ("puzzled", "没听懂|没听清|什么意思[呀呢啊？?]|你是说[？?]|^咦[，？?]"),
          ("shake", "我不同意|不赞成|不建议|不是这样|不可以|不太对|^不行"),
          ("nod", "我同意|说得对|没错|^嗯嗯|^好的[呀啊，。！～]|^对呀"),
          ("heart","比心|比个心|爱你哟|爱你呀"), ("cheer","加油|冲鸭|冲呀|为你打气"),
@@ -52,7 +58,7 @@ def choose(reply):
 
 
 def ambient(previous):
-    return random.choice([m for m in ("hair", "boba", "peek", "popcorn", "stretch", "read", "console") if m != previous])
+    return random.choice([m for m in ("hair", "boba", "peek", "popcorn", "stretch", "read", "console", "dream", "yawn") if m != previous])
 
 
 def delay():

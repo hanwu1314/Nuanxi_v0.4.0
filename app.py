@@ -95,6 +95,7 @@ class App:
         self.q_character=False;self.public_speaking=False;self.private_stage_active=False
         self.action_mode="idle";self.action_until=0;self.action_frame_start=0; self.actor_mode=""
         self.next_idle=time.monotonic()+reactions.delay()
+        self.resting=False
         self.previous_idle=None;self.pending_expression=None
         self.auto_actions=tk.BooleanVar(value=self.settings.get("auto_actions",True))
         self.idle_actions=tk.BooleanVar(value=self.settings.get("idle_actions",True))
@@ -746,6 +747,7 @@ class App:
     def preview_action(self):
         if self.busy or self.speaking or self.mic:
             self.status.set("请先结束对话，再播放动作。");return
+        self.end_rest()
         mapping=reactions.ACTIONS
         mode=mapping.get(self.action_label.get(),"idle")
         self.action_mode=mode;self.action_until=time.monotonic()+6;self.actor_mode=""
@@ -969,13 +971,15 @@ class App:
         self.stop_watch();self.stop_live();self.demo=not self.demo;self.speech_ui.update_send()
         self.status.set("离线模拟已开启（不联网、不识别图像）" if self.demo else "离线模拟已关闭")
     def pet_hover(self,e):
-        if self.drag_origin or self.busy or self.mic or self.speaking or time.monotonic()<self.action_until:
+        if self.drag_origin or self.busy or self.mic or self.speaking or (not self.resting and time.monotonic()<self.action_until):
             self.head_pat.reset()
             return
         if self.head_pat.move(e.x,e.y,time.monotonic()):
+            self.end_rest()
             self.animate("pat")
 
     def pet_down(self,e):
+        self.end_rest()
         self.head_pat.reset()
         self.drag_origin=(e.x_root,e.y_root,self.root.winfo_x(),self.root.winfo_y())
         self.press_time=time.monotonic()
@@ -1055,13 +1059,33 @@ class App:
         self.next_idle=self.action_until+reactions.delay()
         if share:self.stage.react(mode,duration,caption)
 
+    def end_rest(self):
+        if self.resting:
+            self.resting=False
+            self.action_until=0
+            self.stage.react()
+            self.next_idle=time.monotonic()+reactions.delay()
+
     def idle_tick(self,now):
+        if self.resting:
+            if (not self.idle_actions.get() or self.busy or self.speaking or self.mic
+                    or self.quick_open or self.drag_origin):
+                self.end_rest()
+            elif now>=self.action_until:
+                if self.action_mode=="yawn":
+                    self.animate("nap",True,duration=9.6)
+                elif self.action_mode=="nap":
+                    self.animate("wake",True)
+                else:
+                    self.end_rest()
+            return
         if now<self.next_idle:return
         self.next_idle=now+reactions.delay()
         if (not self.idle_actions.get() or self.busy or self.speaking or self.mic
                 or self.quick_open or now<self.action_until or self.drag_origin):return
         self.previous_idle=reactions.ambient(self.previous_idle)
         self.animate(self.previous_idle,True)
+        self.resting=self.previous_idle=="yawn"
 
     def pet_mode(self):
         if self.mic:return "listen"
@@ -1186,6 +1210,7 @@ class App:
         self.begin_capture(False)
     def begin_job(self,kind,seconds):
         self.reply_entry=None
+        self.end_rest()
         self.action_until=0;self.stage.react();self.pending_expression=None
         self.job_id+=1;self.job_kind=kind;self.job_deadline=time.monotonic()+seconds;self.busy=True
         return self.job_id
@@ -1195,6 +1220,7 @@ class App:
         if self.job_kind=="seven":self.seven.cancel()
         self.busy=False;self.job_kind="";self.job_deadline=0
     def cancel_current(self,detail="已取消等待、暂停陪看和公开弹幕回复。可重新打字或说话；已发送请求可能仍在处理。"):
+        self.end_rest()
         self.drag_origin=None;self.head_pat.reset()
         old_kind=self.job_kind
         self.warm_cancel.set();self.warm_error=""
@@ -1402,6 +1428,7 @@ class App:
         except ValueError as e:self.status.set(str(e));self.open_panel();self.nb.select(2);return
         except Exception:self.status.set("无法打开麦克风，请检查设备和 Windows 麦克风权限。");return
         self.action_until=0
+        self.end_rest()
         self.mic_private=self.memory_private()
         self.mic=True;self.miclabel.set("● 停止并发送");self.status.set("正在录音（最多 30 秒）；再次按快捷键停止。")
         self.bubble_say("我在听……")
@@ -1443,6 +1470,7 @@ class App:
         self.voice.set(False);self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
     def show_reply(self,reply,public=False,interactive=False,explicit=False):
         if not reply:return
+        self.end_rest()
         self.add_log("暖汐",reply,"pet"); self.bubble_say(reply,public); self.last_spoke=time.monotonic()
         self.action_mode="talk";self.action_until=time.monotonic()+max(1.5,min(6,len(reply)/8))
         if interactive and not public:self.speech_ui.last=reply
@@ -1478,6 +1506,7 @@ class App:
             self.speech_ui.status.set(str(e))
             self.status.set(str(e));self.add_log("语音",str(e),"notice");return
         self.pending_expression=None
+        self.end_rest()
         self.public_speaking=public
         self.speaking=True;self.speech_id+=1;sid=self.speech_id
         cancel=Playback();self.local_speech_cancel=cancel;self.local_speech_active=bool(cfg)
