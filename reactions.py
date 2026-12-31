@@ -62,7 +62,42 @@ class Reply(str):
         return obj
 
 
+def clean_caption(text):
+    return re.sub(r"(?i)(?:<|&lt;)\s*br\s*/?\s*(?:>|&gt;)", "\n", str(text)).replace("\r\n","\n").strip()
+
+
+class Pages:
+    """Bounded lines, preferring sentence breaks. All timings are monotonic."""
+    def __init__(self,text,measure=None):
+        self.pages=[]
+        self.ends=[]
+        self.duration=0
+        if measure is None:
+            measure=lambda line:sum(8 if ch.isascii() else 15 for ch in line)
+        lines=[]
+        for paragraph in clean_caption(text).splitlines():
+            rest=paragraph.strip()
+            while rest:
+                n=1
+                while n<len(rest) and measure(rest[:n+1])<=222:n+=1
+                if n<len(rest):
+                    n=next((j for j in range(n,n//2,-1) if rest[j-1] in "。！？；，、,.!?;： "),n)
+                lines.append(rest[:n].strip())
+                rest=rest[n:].lstrip()
+        for i in range(0,len(lines),2):
+            page="\n".join(lines[i:i+2])
+            self.pages.append(page)
+            self.duration+=max(2.4,min(6.5,len(page)/6))
+            self.ends.append(self.duration)
+
+    def at(self,seconds):
+        from bisect import bisect_right
+        if not self.pages:return ""
+        return self.pages[min(len(self.pages)-1,bisect_right(self.ends,seconds))]
+
+
 def parse(text):
+    text=clean_caption(text)
     suffix = TAG.search(text)
     mood = suffix[1].strip().lower() if suffix else ""
     return TAG.sub("", text).split("[[mood:")[0].strip(), mood
@@ -80,7 +115,7 @@ def ambient(previous):
 
 
 def delay():
-    return random.uniform(30, 120)
+    return random.uniform(8, 20)
 
 class HeadPat:
     """Detect a horizontal stroke and reversal in the local canvas head area."""

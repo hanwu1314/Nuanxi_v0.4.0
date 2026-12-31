@@ -40,9 +40,9 @@ function apply(s){
     else if(pet.paused)pet.play().catch(()=>{});
   }else{pet.pause();current='';videoReady=false;}
   showIdentity();
-  words.textContent=s.caption||'';speaker.textContent=s.speaker?('回复 '+s.speaker):'暖汐';caption.style.visibility=s.caption?'visible':'hidden';
+  words.textContent=s.page??s.caption??'';words.style.whiteSpace='pre-line';speaker.textContent=s.speaker?('回复 '+s.speaker):'暖汐';caption.style.visibility=s.caption?'visible':'hidden';
   caption.style.flexShrink='0';
-  caption.style.fontSize=words.textContent.length>96?'16px':words.textContent.length>50?'19px':'22px';
+  caption.style.fontSize='clamp(12px, 4vw, 22px)';
 }
 function disconnected(){
   // Keep the last confirmed identity; use the preloaded Q-version idle image.

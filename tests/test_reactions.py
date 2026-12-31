@@ -69,12 +69,23 @@ class ReactionTests(unittest.TestCase):
                 self.assertEqual(stage.snapshot()["mode"],clip)
         self.assertEqual(reactions.doll_clip("nap","../bad"),"nap")
 
+    def test_pages(self):
+        text="第一句。<br />第二句。&lt;br&gt;"+"一二三四五六七八九十。"*28+"最后一句。"
+        pages=reactions.Pages(text)
+        self.assertTrue(all(len(p.splitlines())<=2 for p in pages.pages))
+        self.assertEqual("".join(pages.pages).replace("\n",""),reactions.clean_caption(text).replace("\n",""))
+        self.assertTrue(pages.at(pages.duration).endswith("最后一句。"))
+        stage=Stage()
+        stage.set("talk",text,seconds=15)
+        with patch("livestream.time.monotonic",return_value=stage._started+stage._pages.duration-0.1):
+            self.assertTrue(stage.snapshot()["page"].endswith("最后一句。"))
+
     def test_ambient(self):
         previous = None
         for _ in range(100):
             mode = reactions.ambient(previous)
             self.assertNotEqual(mode, previous)
-            self.assertTrue(30 <= reactions.delay() <= 120)
+            self.assertTrue(8 <= reactions.delay() <= 20)
             previous = mode
 
     def test_stage(self):

@@ -8,7 +8,7 @@ import json, threading, time, hmac, hashlib, uuid, urllib.request, urllib.parse,
 from core import NoRedirect
 
 ROOT=Path(__file__).resolve().parent
-from reactions import ACTIONS, DOLL_CLIPS
+from reactions import ACTIONS, DOLL_CLIPS, Pages, clean_caption
 STATES=set(ACTIONS.values()) | DOLL_CLIPS
 BILI="https://live-open.biliapi.com"
 MAX_PACKET=4*1024*1024
@@ -43,27 +43,33 @@ class Stage:
     def __init__(self):
         self._voice=None
         self._reaction=None
+        self._pages=Pages("");self._started=0
         self._lock=threading.Lock();self._state={"mode":"idle","caption":"","speaker":"","expires":0,"character":False};self.server=None
     def set(self,mode="idle",caption="",speaker="",seconds=12,character=None):
         with self._lock:
             self._voice=None
             self._reaction=None
+            caption=clean_caption(caption)
+            self._pages=Pages(caption)
+            self._started=time.monotonic()
+            if seconds and len(self._pages.pages)>1:seconds=max(seconds,self._pages.duration)
             self._talk_end=time.monotonic()+max(1.5,min(6,len(caption)/8))
-            self._state={"mode":mode if mode in STATES else "idle","caption":str(caption)[:180],"speaker":str(speaker)[:30],"expires":time.monotonic()+seconds if seconds else 0,"character":self._state["character"] if character is None else bool(character)}
+            self._state={"mode":mode if mode in STATES else "idle","caption":caption,"speaker":str(speaker)[:30],"expires":time.monotonic()+seconds if seconds else 0,"character":self._state["character"] if character is None else bool(character)}
     def bind_voice(self,caption,token):
         with self._lock:
-            if self._state["mode"]=="talk" and self._state["caption"]==caption[:180]:
+            if self._state["mode"]=="talk" and self._state["caption"]==clean_caption(caption):
                 self._voice=token
 
     def react(self,mode=None,seconds=0,caption=None):
         with self._lock:
-            if caption is not None and self._state["caption"]!=caption[:180]:return
+            if caption is not None and self._state["caption"]!=clean_caption(caption):return
             if caption is not None:self._talk_end=0
             self._reaction=(mode,time.monotonic()+seconds) if mode in STATES else None
 
     def snapshot(self):
         with self._lock:
             s=dict(self._state)
+            s["page"]=self._pages.at(time.monotonic()-self._started)
             talking=False
             reaction=self._reaction
             voice=self._voice
@@ -71,7 +77,7 @@ class Stage:
                 talking=self._voice.active() if self._voice is not None else time.monotonic()<self._talk_end
                 if not talking:s["mode"]="idle"
         if s["expires"] and time.monotonic()>s["expires"]:
-            s.update(caption="",speaker="")
+            s.update(caption="",speaker="",page="")
             if not talking or voice is None:s["mode"]="idle"
         if reaction and time.monotonic()<reaction[1]:s["mode"]=reaction[0]
         s.pop("expires",None);return s

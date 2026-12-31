@@ -1,6 +1,7 @@
 import os, sys, math, json, time, threading, queue, webbrowser
 from pathlib import Path
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk, messagebox, filedialog
 import random
 import reactions
@@ -220,6 +221,11 @@ class App:
         r.geometry(f"{w}x{h}+{max(0,r.winfo_screenwidth()-w-30)}+{max(0,r.winfo_screenheight()-h-100)}")
         self.cv=tk.Canvas(r,width=w,height=h,bg=TRANS if win.WINDOWS else BG,highlightthickness=0)
         self.cv.pack()
+        self.bubble_font=tkfont.Font(root=r,family="Microsoft YaHei UI",size=-14)
+        self.bubble_start=time.monotonic()
+        self.bubble_pages=reactions.Pages(self.bubble,self.bubble_font.measure)
+        self.bubble_until=self.bubble_start+8
+        self.stage_hold=""
         self.cv.bind("<ButtonPress-1>",self.pet_down); self.cv.bind("<B1-Motion>",self.pet_drag); self.cv.bind("<ButtonRelease-1>",self.pet_up)
         self.cv.bind("<Motion>",self.pet_hover)
         self.cv.bind("<Leave>",lambda _:self.head_pat.reset())
@@ -230,7 +236,8 @@ class App:
         pw,ph=min(sw-35,int(640*scale)),min(sh-110,int(880*scale))
         self.panel.geometry(f"{pw}x{ph}+{max(0,(sw-pw)//2)}+{max(0,(sh-ph-80)//2)}")
         self.panel.minsize(min(pw,605),min(ph,540)); self.panel.configure(bg=BG)
-        self.panel.protocol("WM_DELETE_WINDOW",lambda:self.panel.withdraw())
+        self.panel.protocol("WM_DELETE_WINDOW",self.panel.withdraw)
+        self.panel.bind("<Unmap>",lambda event:self.close_keys() if event.widget is self.panel else None,add="+")
         self.panel.withdraw()
         self.status=tk.StringVar(value="待机 · 未录音 · 未发送游戏画面")
         self.endpoint=tk.StringVar(value=self.settings["endpoint"])
@@ -327,7 +334,7 @@ class App:
             row=8,column=0,sticky="w",pady=(5,0))
         actions=ttk.Frame(chat);actions.grid(row=9,column=0,sticky="w")
         ttk.Checkbutton(actions,text="回复自动选动作",variable=self.auto_actions).pack(side="left")
-        ttk.Checkbutton(actions,text="随机待机动作（30–120 秒）",variable=self.idle_actions).pack(side="left",padx=8)
+        ttk.Checkbutton(actions,text="随机待机动作（间隔 8–20 秒）",variable=self.idle_actions).pack(side="left",padx=8)
         toys=ttk.Frame(chat);toys.grid(row=10,column=0,sticky="ew",pady=(3,0))
         ttk.Label(toys,text="睡觉玩偶").pack(side="left")
         picker=ttk.Combobox(toys,textvariable=self.doll,state="readonly",values=reactions.DOLL_OPTIONS,width=14)
@@ -391,6 +398,7 @@ class App:
         self.toggle_character_default()
         self.init_quick()
         self.open_panel()
+        self.root.after_idle(self.open_panel)
 
     def refresh_key_labels(self):
         self.key_hint.set("  ｜  ".join(f"{label}  {self.bindings[action]}" for label,action in
@@ -403,9 +411,9 @@ class App:
             self.key_panel.deiconify();self.key_panel.lift()
             return
         q=self.key_panel=tk.Toplevel(self.panel)
+        q.withdraw()
         q.title("暖汐 · 快捷键设置");q.configure(bg=BG);q.resizable(False,False)
-        q.transient(self.panel)
-        q.protocol("WM_DELETE_WINDOW",q.withdraw)
+        q.protocol("WM_DELETE_WINDOW",self.close_keys)
         form=ttk.Frame(q,padding=18);form.pack(fill="both",expand=True)
         ttk.Label(form,text="全局快捷键",style="Heading.TLabel").grid(row=0,column=0,columnspan=5,sticky="w")
         ttk.Label(form,text="勾选组合键，再选择主键。F1–F12 可单独使用，其他键需搭配 Ctrl 或 Alt。",
@@ -425,7 +433,14 @@ class App:
         ttk.Button(form,text="恢复默认",command=lambda:self.fill_keys(DEFAULT_KEYS)).grid(row=7,column=0,sticky="ew",padx=(0,8))
         self.key_apply=ttk.Button(form,text="保存并应用",style="Accent.TButton",command=self.apply_keys)
         self.key_apply.grid(row=7,column=1,columnspan=4,sticky="ew")
+        q.update_idletasks()
+        q.deiconify();q.lift()
         q.after(120,self.apply_capture_protection)
+
+    def close_keys(self):
+        if self.key_panel is not None:
+            self.key_panel.destroy()
+            self.key_panel=None
 
     def fill_keys(self,values):
         for action,(flags,key) in self.key_fields.items():
@@ -447,8 +462,8 @@ class App:
 
     def keys_applied(self,settings,error):
         self.key_pending=False
-        self.key_apply.state(["!disabled"])
-        if error:self.key_status.set(error);return
+        if self.key_panel is not None:self.key_apply.state(["!disabled"])
+        if error:self.status.set(error);self.key_status.set(error);return
         self.bindings=settings
         self.settings["hotkeys"]=dict(settings)
         self.refresh_key_labels()
@@ -1003,7 +1018,7 @@ class App:
             return
         if self.head_pat.move(e.x,e.y,time.monotonic()):
             self.end_rest()
-            self.animate("pat")
+            self.animate("pat",True)
 
     def pet_down(self,e):
         self.end_rest()
@@ -1033,7 +1048,9 @@ class App:
         self.drag_origin=None
         if held:
             if not (self.mic or self.speaking or self.busy):
-                self.animate("land",duration=1.6)
+                self.animate("land",True,duration=1.6)
+            elif self.stage_hold:self.stage.react()
+            self.stage_hold=""
         elif self.panel.state()=="withdrawn":self.open_panel()
         else:self.panel.withdraw()
 
@@ -1079,7 +1096,8 @@ class App:
     def copy_status(self):
         self.root.clipboard_clear();self.root.clipboard_append(self.status.get())
     def open_panel(self):
-        self.panel.deiconify();self.panel.lift();win.exclude_from_capture(self.panel.winfo_id(),self.protect_capture.get())
+        self.panel.state("normal");self.panel.deiconify();self.panel.lift()
+        win.exclude_from_capture(self.panel.winfo_id(),self.protect_capture.get())
     def animate(self,mode,share=False,caption=None,duration=3.2):
         clip=self.sleep_clip(mode)
         self.actor_mode="";self.action_mode=mode
@@ -1112,7 +1130,7 @@ class App:
         if (not self.idle_actions.get() or self.busy or self.speaking or self.mic
                 or self.quick_open or now<self.action_until or self.drag_origin):return
         self.previous_idle=reactions.ambient(self.previous_idle)
-        self.animate(self.previous_idle,True)
+        self.animate(self.previous_idle,True,duration=3.2 if self.previous_idle=="yawn" else random.choice((6.4,9.6)))
         self.resting=self.previous_idle=="yawn"
 
     def pet_mode(self):
@@ -1125,8 +1143,14 @@ class App:
     def draw_pet(self):
         if self.closed:return
         self.frame+=1; c=self.cv; c.delete("art")
+        mode=self.pet_mode()
+        if self.drag_origin and mode in ("lift","wiggle"):
+            if mode!=self.stage_hold or time.monotonic()>=self.refresh_hold:
+                self.stage_hold=mode;self.refresh_hold=time.monotonic()+0.45
+                self.stage.react(mode,1.2)
+        elif self.stage_hold:
+            self.stage_hold="";self.stage.react()
         if self.q_character and self.actor_frames:
-            mode=self.pet_mode()
             if mode!=self.actor_mode:
                 self.load_action(mode)
                 self.actor_mode=mode;self.action_frame_start=time.monotonic()
@@ -1135,9 +1159,7 @@ class App:
             ends=self.actor_timing.get(mode) or self.actor_timing["idle"]
             idx=bisect_right(ends,(time.monotonic()-self.action_frame_start)%ends[-1])
             c.create_image(135,133,image=frames[idx],tags="art")
-            if self.bubble:
-                c.create_rectangle(13,5,257,58,fill=BG,outline="#5F9CB5",width=2,tags="art")
-                c.create_text(135,30,text=self.bubble[:58],width=226,fill=INK,font=("Microsoft YaHei UI",10),tags="art")
+            self.draw_bubble()
             self.root.after(55,self.draw_pet);return
         # Always use the approved character even if animation decoding fails.
         try:
@@ -1147,9 +1169,20 @@ class App:
             c.create_image(135,133,image=self.fallback_photo,tags="art")
         except Exception:
             c.create_text(135,130,text="暖汐 · 素材缺失",fill=INK,tags="art")
+        self.draw_bubble()
         self.root.after(100,self.draw_pet)
+
+    def draw_bubble(self):
+        if not self.bubble:return
+        page=self.bubble_pages.at(time.monotonic()-self.bubble_start)
+        self.cv.create_rectangle(13,5,257,58,fill=BG,outline="#5F9CB5",width=2,tags="art")
+        self.cv.create_text(135,31,text=page,justify="center",fill=INK,font=self.bubble_font,tags="art")
+
     def bubble_say(self,text,public=False):
-        self.bubble=text;self.bubble_public=public;self.bubble_until=time.monotonic()+16
+        self.bubble=reactions.clean_caption(text);self.bubble_public=public
+        self.bubble_pages=reactions.Pages(self.bubble,self.bubble_font.measure)
+        self.bubble_start=time.monotonic()
+        self.bubble_until=self.bubble_start+max(16,self.bubble_pages.duration)
     def add_log(self,who,text,tag):
         self.logbox.configure(state="normal")
         self.logbox.insert("end",who+"  "+time.strftime("%H:%M")+"\n",tag)
@@ -1249,7 +1282,7 @@ class App:
         self.busy=False;self.job_kind="";self.job_deadline=0
     def cancel_current(self,detail="已取消等待、暂停陪看和公开弹幕回复。可重新打字或说话；已发送请求可能仍在处理。"):
         self.end_rest()
-        self.drag_origin=None;self.head_pat.reset()
+        self.drag_origin=None;self.head_pat.reset();self.stage_hold="";self.stage.react()
         old_kind=self.job_kind
         self.warm_cancel.set();self.warm_error=""
         self.local_runtime.close()
@@ -1681,7 +1714,32 @@ class App:
 
 def main():
     win.dpi_aware()
-    root=tk.Tk()
-    App(root,demo="--demo" in sys.argv)
-    root.mainloop()
+    event=None
+    if win.WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        kernel.CreateEventW.argtypes=[ctypes.c_void_p,wintypes.BOOL,wintypes.BOOL,wintypes.LPCWSTR]
+        kernel.CreateEventW.restype=wintypes.HANDLE
+        event=kernel.CreateEventW(None,False,False,r"Local\Nuanxi.Panel.040")
+        exists=ctypes.get_last_error()==183
+        if event:
+            event=wintypes.HANDLE(event)
+            if exists:
+                kernel.SetEvent(event)
+                kernel.CloseHandle(event)
+                return
+    try:
+        root=tk.Tk()
+        app=App(root,demo="--demo" in sys.argv)
+        if event:
+            def check_panel():
+                if kernel.WaitForSingleObject(event,0)==0:
+                    app.open_panel()
+                    app.panel.focus_force()
+                root.after(250,check_panel)
+            check_panel()
+        root.mainloop()
+    finally:
+        if event:kernel.CloseHandle(event)
 if __name__=="__main__":main()
