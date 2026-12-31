@@ -267,7 +267,12 @@ class App:
         stt=self.add_tab(" 语音设置 ")
         self.speech_ui=SpeechSettings(self,stt)
         mem=self.add_tab(" 记忆/人格 ",10)
-        self.memory_panel=MemoryPanel(mem,self.memory,self.status)
+        self.memory_notice=tk.StringVar()
+        self.memory_result=""
+        self.memory_reason=""
+        self.reply_entry=None
+        self.memory_panel=MemoryPanel(mem,self.memory,self.status,self.memory_notice,self.memory_changed)
+        self.refresh_memory_notice()
         chat.grid_columnconfigure(0,weight=1);chat.grid_rowconfigure(1,weight=1)
         ttk.Label(chat,textvariable=self.key_hint,style="Muted.TLabel",wraplength=550).grid(row=0,column=0,sticky="ew",pady=(0,8))
         self.logbox=tk.Text(chat,wrap="word",width=30,height=6,state="disabled",background=PANEL,foreground=INK,relief="flat",font=("Microsoft YaHei UI",11),padx=12,pady=12)
@@ -294,6 +299,8 @@ class App:
         ttk.Combobox(row,textvariable=self.action_label,state="readonly",values=("待机","聊天","庆祝","受惊","思考","打瞌睡"),width=13).pack(side="left",padx=4)
         ttk.Button(row,text="朗读上一条",command=lambda:self.speech_ui.read_command("/朗读")).pack(side="right")
         ttk.Button(row,text="播放动作",command=self.preview_action).pack(side="left",padx=4)
+        ttk.Label(chat,textvariable=self.memory_notice,style="Muted.TLabel",wraplength=530).grid(
+            row=8,column=0,sticky="w",pady=(5,0))
         self.add_log("暖汐","嗨！我是暖汐，给我接好 AI 接口，我就能陪你聊游戏啦。","pet")
         ttk.Checkbutton(game,text="允许七日杀聊天（本次运行）",variable=self.seven.enabled,command=self.seven.toggle).pack(anchor="w")
         ttk.Label(game,textvariable=self.seven.info,wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(2,5))
@@ -1036,6 +1043,7 @@ class App:
         if self.busy or self.mic:return
         self.begin_capture(False)
     def begin_job(self,kind,seconds):
+        self.reply_entry=None
         self.job_id+=1;self.job_kind=kind;self.job_deadline=time.monotonic()+seconds;self.busy=True
         return self.job_id
     def job_event(self,jid,kind,payload):
@@ -1062,9 +1070,10 @@ class App:
             self.status.set("有任务正在等待。请先点“取消等待”。");return
         if self.demo:
             self.status.set("当前是离线模拟，请先关闭离线体验。");return
-        self.ask("你好，请用一句话回复我，确认聊天接口正常。")
+        self.ask("你好，请用一句话回复我，确认聊天接口正常。",test=True)
     def tick(self):
         if self.closed:return
+        self.refresh_memory_notice()
         now=time.monotonic()
         if self.busy and self.job_deadline and now>=self.job_deadline:
             self.cancel_current("本次请求等待超时，已恢复可输入状态；请重试或检查接口。")
@@ -1120,38 +1129,87 @@ class App:
             self.status.set(str(e));self.nb.select(2);return
         self.text.delete(0,"end")
         self.ask(text,plan=self.speech_ui.plan_action())
+    def memory_block(self):
+        if self.live_active:return "直播互动中"
+        if self.stage.server is not None:return "OBS 舞台已开启"
+        if self.share_private.get():return "允许分享私聊回复"
+        if self.obs_pet_capture.get():return "允许窗口采集"
+        if not self.protect_capture.get():return "防截图保护已关闭"
+        return ""
+
     def memory_private(self):
-        # Never send recalled private data to the model for output that might be shared.
-        if getattr(self,"live_active",False):return False
-        if getattr(getattr(self,"stage",None),"server",None) is not None:return False
-        for flag in ("share_private","obs_pet_capture"):
-            var=getattr(self,flag,None)
-            if var is not None and var.get() is True:return False
-        protect=getattr(self,"protect_capture",None)
-        if protect is not None and protect.get() is False:return False
-        return True
-    def memory_args(self,text,allowed=True):
-        memory=getattr(self,"memory",None)
-        if not allowed or memory is None:return {}
-        context=memory.context(text)
+        return not self.memory_block()
+
+    def memory_changed(self):
+        self.memory_result=""
+        self.reply_entry=None
+        self.refresh_memory_notice()
+
+    def refresh_memory_notice(self):
+        d=self.memory.data
+        reason=self.memory_block()
+        if self.mic and reason:self.mic_private=False
+        if self.memory_reason!=reason:
+            self.memory_reason=reason
+            self.memory_result=""
+        if self.memory.load_error:
+            note="记忆文件读取失败，已暂停读写并保留原文件"
+        elif not d["enabled"]:
+            note="长期记忆已关闭，可在「记忆/人格」开启"
+        elif reason:
+            local=d["archive"] and d["shared_archive"]
+            note=reason+(" · 仅本地保存输入，不调用记忆" if local else " · 记忆读写暂停")
+            if local and self.memory_result:note+=" · "+self.memory_result
+        elif self.memory_result:
+            note=self.memory_result
+        else:
+            mode="文字和语音转写归档已开启" if d["archive"] else ("只学习明确偏好" if d["auto"] else "仅手动添加")
+            note=f"长期记忆 · {len(d['entries'])} 条 · {mode}"
+        if self.memory_notice.get()!=note:self.memory_notice.set(note)
+
+    def prepare_memory(self,text,source,private,*,recall=True,with_image=False):
+        # Retrieve before recording so this very question cannot become its own answer.
+        self.refresh_memory_notice()
+        context=self.memory.context(text) if private and recall and not with_image else {}
+        entry,note=self.memory.record(text,source,shared=not private)
+        if entry:self.memory_panel.refresh()
+        if entry and private and not with_image and self.memory.data["archive"] and self.memory.data["replies"]:
+            self.reply_entry=(self.job_id,entry)
+        self.memory_result=("语音转写" if source=="voice" else "文字")+" · "+note
+        if context:
+            self.memory_result+=f" · 本次附带 {len(context['memories'])} 条记忆"
+        elif with_image:
+            self.memory_result+=" · 带图提问不调用记忆"
+        self.refresh_memory_notice()
         return {"memory":context} if context else {}
-    def learn_private(self,text):
-        memory=getattr(self,"memory",None)
-        if memory is not None and self.memory_private() and memory.learn(text):
-            panel=getattr(self,"memory_panel",None)
-            if panel:panel.refresh()
-    def ask(self,text,plan=False):
+
+    def remember_reply(self,reply):
+        pending=self.reply_entry
+        self.reply_entry=None
+        if not pending or pending[0]!=self.job_id or not self.memory_private():return
+        note=self.memory.attach_reply(pending[1],reply)
+        if note:
+            self.memory_panel.refresh()
+            self.memory_result+=" · "+note
+            self.refresh_memory_notice()
+
+    def ask(self,text,plan=False,test=False):
         if self.busy:return
         if self.demo:
-            self.learn_private(text);self.add_log("你",text,"you");self.show_reply("（离线模拟）好呀！让我陪你玩一会儿～")
+            self.prepare_memory(text,"text",self.memory_private(),recall=False)
+            self.reply_entry=None
+            self.add_log("你",text,"you");self.show_reply("（离线模拟）好呀！让我陪你玩一会儿～")
             return
         try:c=self.snapshot_config()
         except ValueError as e:self.status.set(str(e));self.nb.select(2);return
-        self.add_log("你",text,"you"); jid=self.begin_job("chat",60);self.status.set("正在请求聊天模型…");self.private_stage("think")
+        self.add_log("你",text,"you"); jid=self.begin_job("chat",60);self.test_job=jid if test else None;self.status.set("正在请求聊天模型…");self.private_stage("think")
         self.plan_job=jid if plan else None
-        private=self.memory_private();self.private_job_id=jid if private else None;self.learn_private(text)
-        history=self.history[-10:] if private else []
-        memargs=self.memory_args(text,private)
+        private=self.memory_private();self.private_job_id=jid if private else None
+        history=self.history[-10:] if private and not test else []
+        memargs={} if test else self.prepare_memory(text,"text",private)
+        if test:
+            self.memory_result="测试聊天接口 · 不保存或调用记忆"
+            self.refresh_memory_notice()
         # When the user presses the hotkey in a watched game, they may ask about it. Text
         # typing in the panel is never screenshot automatically; use "看一眼" to ask visually.
         def work():
@@ -1176,23 +1234,16 @@ class App:
                 c=self.snapshot_config()
             except ValueError as e:self.status.set(str(e));return
             jid=self.begin_job("asr",105);self.status.set("正在云端识别语音…")
-            target=self.target; epoch=self.watch_epoch; watch=self.watching and c==self.approved_capture; private=self.memory_private(); self.private_job_id=jid if private else None; history=self.history[-10:] if private else []
+            private=self.mic_private and self.memory_private()
+            self.private_job_id=jid if private else None
+            target=self.target;epoch=self.watch_epoch;watch=self.watching and c==self.approved_capture
             def work():
                 try:
-                    api=Api(c); text=api.transcribe(wav)
+                    text=Api(c).transcribe(wav)
                     if self.closed or jid!=self.job_id:return
-                    if not text:self.job_event(jid,"failed",("没听清，试试再说一次。",None));return
-                    self.job_event(jid,"recognized",text)
-                    jpeg=None
-                    if watch and not self.closed and epoch==self.watch_epoch and win.is_target_foreground(target):
-                        result=win.capture(target)
-                        if result and not self.closed and epoch==self.watch_epoch and win.is_target_foreground(target):
-                            jpeg,thumb=result
-                    # Current foreground game context is optional, only under explicit watch permission.
-                    if jpeg is not None and epoch!=self.watch_epoch:jpeg=None
-                    if self.closed or jid!=self.job_id:return
-                    reply=api.chat(history,text,jpeg=jpeg,**self.memory_args(text,private and jpeg is None))
-                    self.job_event(jid,"got_reply",(reply,None,False,text))
+                    if not text:
+                        self.job_event(jid,"failed",("没听清，试试再说一次。",None));return
+                    self.job_event(jid,"recognized",(text,c,target,epoch,watch))
                 except Exception as e:self.job_event(jid,"failed",(str(e),None))
             threading.Thread(target=work,daemon=True).start()
             return
@@ -1204,8 +1255,35 @@ class App:
             self.recorder.start()
         except ValueError as e:self.status.set(str(e));self.open_panel();self.nb.select(2);return
         except Exception:self.status.set("无法打开麦克风，请检查设备和 Windows 麦克风权限。");return
+        self.mic_private=self.memory_private()
         self.mic=True;self.miclabel.set("● 停止并发送");self.status.set("正在录音（最多 30 秒）；再次按快捷键停止。")
         self.bubble_say("我在听……")
+    def recognized(self,jid,payload):
+        text,c,target,epoch,watch=payload
+        private=self.private_job_id==jid
+        if private and not self.memory_private():
+            self.finish_job()
+            self.status.set("分享权限已改变，已取消本次语音提问。")
+            return
+        self.add_log("你（语音）",text,"you")
+        self.job_kind="chat";self.job_deadline=time.monotonic()+60
+        self.status.set("语音识别成功，正在请求聊天模型…");self.private_stage("think")
+        capture=bool(watch and epoch==self.watch_epoch and win.is_target_foreground(target))
+        # Archive immediately on the UI thread, even when chat subsequently fails.
+        memargs=self.prepare_memory(text,"voice",private,with_image=capture)
+        history=self.history[-10:] if private and not capture else []
+        def work():
+            try:
+                jpeg=None
+                if capture and not self.closed and jid==self.job_id and epoch==self.watch_epoch and win.is_target_foreground(target):
+                    result=win.capture(target)
+                    if result and epoch==self.watch_epoch:jpeg=result[0]
+                if self.closed or jid!=self.job_id:return
+                reply=Api(c).chat(history,text,jpeg=jpeg,**memargs)
+                self.job_event(jid,"got_reply",(reply,None,False,text))
+            except Exception as e:self.job_event(jid,"failed",(str(e),None))
+        threading.Thread(target=work,daemon=True).start()
+
     def stop_audio(self):
         self.local_speech_cancel.set()
         if self.speech_ui.status.get().startswith("正在"):
@@ -1329,9 +1407,7 @@ class App:
                     self.show_reply(reply,public=True)
                 else:self.stage_update("idle")
             elif kind=="recognized":
-                self.learn_private(payload);self.add_log("你（语音）",payload,"you")
-                self.job_kind="chat";self.job_deadline=time.monotonic()+60
-                self.status.set("语音识别成功，正在请求聊天模型…");self.private_stage("think")
+                self.recognized(jid,payload)
             elif kind=="capture_skip":
                 epoch,detail=payload;self.finish_job()
                 if epoch==self.watch_epoch:self.status.set(detail)
@@ -1342,6 +1418,9 @@ class App:
                     if auto:self.watch_count+=1
                     self.status.set("已提交当前截图；等待模型回复。")
             elif kind=="failed":
+                if self.job_kind=="asr":
+                    self.memory_result="未获得语音转写，本次未保存"
+                    self.refresh_memory_notice()
                 detail,epoch=payload;self.finish_job()
                 if self.private_stage_active:self.stage_update("idle")
                 if epoch is None or epoch==self.watch_epoch:
@@ -1358,7 +1437,10 @@ class App:
                 if reply and usertext and self.voice.get() and self.stage.server is not None and not self.stage_private_voice.get():
                     self.status.set("已收到聊天回复；OBS 舞台开启，私聊朗读已暂停。可在对话页勾选恢复。")
                 if reply:
-                    if usertext:self.history.extend([{"role":"user","content":usertext},{"role":"assistant","content":reply}]);self.history=self.history[-10:]
+                    if usertext and self.private_job_id==self.job_id and getattr(self,"test_job",None)!=self.job_id:
+                        self.remember_reply(reply)
+                        self.history.extend([{"role":"user","content":usertext},{"role":"assistant","content":reply}])
+                        self.history=self.history[-10:]
                     publish=bool(visual and not private_game and self.watching and self.share_game.get() and self.stage.server)
                     if publish:self.stage_update("talk",reply,"游戏观察",seconds=15)
                     elif usertext:self.private_stage("talk",reply)
