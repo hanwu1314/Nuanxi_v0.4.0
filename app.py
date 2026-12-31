@@ -11,8 +11,8 @@ from core import Api, Config, changed
 from seven_chat import SevenChat
 import platform_win as win
 import secret_store
-from audio import Recorder, Speaker
-from hotkeys import Hotkeys, ACTIONS, DEFAULT_KEYS, KEYS, MODIFIERS, parse_keys
+from audio import Recorder, Speaker, Playback
+from hotkeys import Hotkeys, ACTIONS, DEFAULT_KEYS, KEYS, MODIFIERS, parse_keys, upgrade_keys
 from memory_store import MemoryStore
 from memory_ui import MemoryPanel
 from livestream import Stage, BiliClient, PublicQueue, Danmaku
@@ -84,6 +84,7 @@ class App:
         self.plan_job=None;self.skip_speech_job=None
         self.job_id=0; self.private_job_id=None; self.job_kind=""; self.job_deadline=0; self.speech_id=0
         self.quick_open=False;self.quick_previous=None;self.quick_popup=None
+        self.look_permission=None;self.look_prompt=False
         self.after_once=None; self.watch_seconds=30; self.last_spoke=0
         self.settings=self.load_settings(); self.memory=MemoryStore(SETTING_PATH.parent/"memory.json"); self.frame=0; self.bubble="点我，陪你打游戏！"
         self.bubble_until=0; self.bubble_public=False; self.drag_origin=None
@@ -119,7 +120,7 @@ class App:
         default["chat_profiles"]=chat_profiles(default["chat_profiles"],default)
         try:default["voice_idle"]=check_idle(int(default["voice_idle"]))
         except (TypeError,ValueError):default["voice_idle"]=BALANCED
-        try:parse_keys(default["hotkeys"])
+        try:default["hotkeys"]=upgrade_keys(default["hotkeys"])
         except ValueError:default["hotkeys"]=dict(DEFAULT_KEYS)
         return default
 
@@ -230,6 +231,7 @@ class App:
         self.voice_mode=tk.StringVar(value=idle_label(self.settings["voice_idle"]))
         self.voice_info=tk.StringVar(value="语音未加载")
         self.bindings=dict(self.settings["hotkeys"])
+        self.look_label=tk.StringVar()
         self.key_hint=tk.StringVar()
         self.quick_label=tk.StringVar()
         self.refresh_key_labels()
@@ -315,7 +317,7 @@ class App:
         ttk.Entry(timer,textvariable=self.interval,width=6).pack(side="left",padx=4)
         ttk.Label(game,text="仅在画面有明显变化时请求模型；最多 60 次 / 每次开关会话。模型判断不值得评论时保持安静。",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(4,10))
         ttk.Button(game,textvariable=self.watchlabel,style="Accent.TButton",command=self.toggle_watch).pack(fill="x",pady=5)
-        ttk.Button(game,text="看一眼（3 秒后截图）",command=self.once).pack(fill="x",pady=5)
+        ttk.Button(game,textvariable=self.look_label,command=self.once).pack(fill="x",pady=5)
         ttk.Button(game,text="停止陪看 / 取消待截图",command=self.stop_watch).pack(fill="x",pady=5)
         ttk.Label(game,text="推荐游戏显示模式：无边框窗口。全屏独占模式可能无法捕获；不注入游戏、不模拟按键。",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=12)
         fields=[("接口根地址（DeepSeek 无需 /v1）",self.endpoint,False),("API Key（默认仅本次运行，可记住）",self.key,True),("视觉聊天模型",self.model,False),("语音转文字模型",self.stt_model,False)]
@@ -357,7 +359,8 @@ class App:
 
     def refresh_key_labels(self):
         self.key_hint.set("  ｜  ".join(f"{label}  {self.bindings[action]}" for label,action in
-                        zip(("打字","说话","紧急停止"),ACTIONS)))
+                        zip(("打字","说话","紧急停止","看一眼"),ACTIONS)))
+        self.look_label.set(f"看一眼（3 秒后截图）　快捷键 {self.bindings['look_hotkey']}")
         self.quick_label.set(f"快捷聊天 ({self.bindings['text_hotkey']})")
 
     def open_keys(self):
@@ -383,10 +386,10 @@ class App:
             ttk.Combobox(form,textvariable=key,values=list(KEYS),width=10,state="readonly").grid(row=i,column=4,padx=(12,0))
         self.fill_keys(self.bindings)
         self.key_status=tk.StringVar(value="保存后立即生效。冲突时保留原有按键。")
-        ttk.Label(form,textvariable=self.key_status,style="Muted.TLabel",wraplength=430).grid(row=5,column=0,columnspan=5,sticky="w",pady=10)
-        ttk.Button(form,text="恢复默认",command=lambda:self.fill_keys(DEFAULT_KEYS)).grid(row=6,column=0,sticky="ew",padx=(0,8))
+        ttk.Label(form,textvariable=self.key_status,style="Muted.TLabel",wraplength=430).grid(row=6,column=0,columnspan=5,sticky="w",pady=10)
+        ttk.Button(form,text="恢复默认",command=lambda:self.fill_keys(DEFAULT_KEYS)).grid(row=7,column=0,sticky="ew",padx=(0,8))
         self.key_apply=ttk.Button(form,text="保存并应用",style="Accent.TButton",command=self.apply_keys)
-        self.key_apply.grid(row=6,column=1,columnspan=4,sticky="ew")
+        self.key_apply.grid(row=7,column=1,columnspan=4,sticky="ew")
         q.after(120,self.apply_capture_protection)
 
     def fill_keys(self,values):
@@ -965,11 +968,16 @@ class App:
         self.root.clipboard_clear();self.root.clipboard_append(self.status.get())
     def open_panel(self):
         self.panel.deiconify();self.panel.lift();win.exclude_from_capture(self.panel.winfo_id(),self.protect_capture.get())
+    def pet_mode(self):
+        if self.speaking:return "talk" if self.local_speech_cancel.active() else "idle"
+        if self.busy:return "think"
+        return self.action_mode if time.monotonic()<self.action_until else "idle"
+
     def draw_pet(self):
         if self.closed:return
         self.frame+=1; c=self.cv; c.delete("art")
         if self.q_character and self.actor_frames:
-            mode="talk" if self.speaking else "think" if self.busy else self.action_mode if time.monotonic()<self.action_until else "idle"
+            mode=self.pet_mode()
             if mode!=self.actor_mode:
                 self.actor_mode=mode;self.action_frame_start=time.monotonic()
             frames=self.actor_frames.get(mode) or self.actor_frames["idle"]
@@ -1012,13 +1020,14 @@ class App:
     def target_changed(self,_=None):
         self.stop_watch(); i=self.combo.current()
         self.target=self.targets[i] if 0<=i<len(self.targets) else None
-    def consent(self):
+    def consent(self,hotkey=False):
         if not self.protect_capture.get():self.status.set("请先恢复防截图保护，再开启游戏陪看。");return False
         if not self.target: self.status.set("请先选择游戏窗口。");return False
         if self.demo:self.status.set("离线体验不会获取或分析游戏画面。");return False
         try: c=self.snapshot_config()
         except ValueError as e:self.status.set(str(e));return False
-        if not messagebox.askyesno("开启画面权限",f"仅在以下窗口处于前台时，截取其可见客户区并发往：\n{self.target.title}\n{c.endpoint}\n\n图像仅驻留内存，不保存本地。接口方仍可能保留请求并计费。确认开启？",parent=self.panel): return None
+        note="本次运行中，每次按「看一眼」快捷键会发送一张该窗口的画面。停止陪看或紧急停止可撤销。\n" if hotkey else ""
+        if not messagebox.askyesno("开启画面权限",note+f"仅在以下窗口处于前台时，截取其可见客户区并发往：\n{self.target.title}\n{c.endpoint}\n\n图像仅驻留内存，不保存本地。接口方仍可能保留请求并计费。确认开启？",parent=self.panel): return None
         return c
     def toggle_watch(self):
         if self.watching:self.stop_watch();return
@@ -1028,10 +1037,40 @@ class App:
         self.watching=True;self.watch_epoch+=1;self.watch_count=0;self.last_thumb=None;self.last_scan=0
         self.watchlabel.set("暂停自动陪看");self.status.set("已启用；切回已选游戏才开始观察。");self.panel.withdraw()
     def stop_watch(self):
+        self.look_permission=None
         self.watching=False;self.approved_capture=None;self.watch_epoch+=1;self.watchlabel.set("开启自动陪看")
         if self.after_once is not None:
             self.root.after_cancel(self.after_once);self.after_once=None
         self.status.set("已停止画面采集；已提交的网络请求无法撤回。")
+    def look_hotkey(self):
+        if self.look_prompt or self.after_once is not None:return
+        if self.busy or self.mic or self.speaking or self.quick_open:
+            self.status.set("当前任务结束后再按「看一眼」。");return
+        if self.demo or not self.protect_capture.get() or not self.target:
+            self.open_panel();self.nb.select(1)
+            self.status.set("请退出离线体验、开启防截图保护，并选择要看的游戏窗口。");return
+        try:c=self.snapshot_config()
+        except ValueError as e:
+            self.open_panel();self.nb.select(2);self.status.set(str(e));return
+        if self.watching or self.look_permission==(self.target,c):
+            if not win.is_target_foreground(self.target):
+                self.status.set("未截图，请先切回已选游戏窗口。");return
+            self.approved_capture=c if not self.watching else self.approved_capture
+            self.last_scan=time.monotonic()
+            self.begin_capture(False)
+            return
+        self.open_panel();self.nb.select(1)
+        self.look_prompt=True
+        epoch=self.watch_epoch
+        try:approved=self.consent(hotkey=True)
+        finally:self.look_prompt=False
+        if not approved or epoch!=self.watch_epoch:return
+        self.look_permission=(self.target,approved)
+        self.approved_capture=approved
+        self.status.set("3 秒后查看已选游戏，后续按键可直接查看。")
+        self.panel.withdraw()
+        self.after_once=self.root.after(3000,self.capture_once)
+
     def once(self):
         if self.busy or self.mic or self.speaking:return
         approved=self.consent()
@@ -1321,7 +1360,9 @@ class App:
             self.status.set(str(e));self.add_log("语音",str(e),"notice");return
         self.public_speaking=public
         self.speaking=True;self.speech_id+=1;sid=self.speech_id
-        cancel=threading.Event();self.local_speech_cancel=cancel;self.local_speech_active=bool(cfg)
+        cancel=Playback();self.local_speech_cancel=cancel;self.local_speech_active=bool(cfg)
+        self.action_until=0
+        if not preview:self.stage.bind_voice(reply,cancel)
         def work():
             try:
                 if cloud:
@@ -1332,7 +1373,9 @@ class App:
                 elif cfg:
                     wav=self.local_runtime.synthesize(cfg,reply,cancel)
                     if not cancel.is_set():self.speaker.play_wave(wav,cancel)
-                else:self.speaker.speak(reply)
+                else:
+                    cancel.until=float("inf")
+                    if not cancel.is_set():self.speaker.speak(reply)
                 if preview and not cloud and not cancel.is_set():
                     self.events.put(("speech_status",(sid,"试听完成。")))
             except Exception as e:
@@ -1340,7 +1383,9 @@ class App:
                     if cloud:msg=str(e) if isinstance(e,bt.SpeechError) else "百炼朗读失败，请检查音频输出设备。"
                     else:msg="本地克隆语音失败："+str(e)[:450] if cfg else "朗读失败，请检查 Windows 中文语音包。"
                     self.events.put(("voice_error",(sid,msg,preview)))
-            finally:self.events.put(("spoken",sid))
+            finally:
+                cancel.until=0
+                self.events.put(("spoken",sid))
         threading.Thread(target=work,daemon=True).start()
     def read_events(self):
         if self.closed:return
@@ -1360,6 +1405,7 @@ class App:
             if kind.startswith("seven_"):self.seven.handle(kind,payload)
             elif kind=="text_hotkey":self.toggle_quick()
             elif kind=="mic_hotkey":self.toggle_mic()
+            elif kind=="look_hotkey":self.look_hotkey()
             elif kind=="stop_hotkey":
                 self.close_quick();self.cancel_current();self.mute()
             elif kind=="keys_applied":self.keys_applied(*payload)

@@ -51,7 +51,7 @@ async function tick(){
   const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),750);
   try{let r=await fetch('/state',{cache:'no-store',signal:controller.signal});if(!r.ok)throw Error();apply(await r.json())}
   catch{disconnected()}
-  finally{clearTimeout(timer);setTimeout(tick,300)}
+  finally{clearTimeout(timer);setTimeout(tick,120)}
 }
 showIdentity();
 tick();

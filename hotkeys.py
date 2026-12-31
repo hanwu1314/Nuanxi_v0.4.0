@@ -1,12 +1,12 @@
-"""Register only the three chosen Windows shortcuts on a dedicated message thread."""
+"""Register only the chosen Windows shortcuts on a dedicated message thread."""
 import ctypes
 from ctypes import wintypes
 import os
 import queue
 import threading
 
-ACTIONS={"text_hotkey":"快捷聊天","mic_hotkey":"开始 / 结束说话","stop_hotkey":"紧急停止"}
-DEFAULT_KEYS=dict(zip(ACTIONS,("Ctrl+Shift+F7","Ctrl+Shift+F8","Ctrl+Shift+F9")))
+ACTIONS={"text_hotkey":"快捷聊天","mic_hotkey":"开始 / 结束说话","stop_hotkey":"紧急停止","look_hotkey":"看一眼"}
+DEFAULT_KEYS=dict(zip(ACTIONS,("Ctrl+Shift+F7","Ctrl+Shift+F8","Ctrl+Shift+F9","Ctrl+Shift+F10")))
 MODIFIERS={"Ctrl":2,"Alt":1,"Shift":4}
 KEYS={f"F{i}":0x6f+i for i in range(1,13)}
 KEYS.update({c:ord(c) for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"})
@@ -16,7 +16,7 @@ WM_UPDATE=0x8001
 
 def parse_keys(settings):
     if not isinstance(settings,dict) or set(settings)!=set(ACTIONS):
-        raise ValueError("请设置全部三个快捷键。")
+        raise ValueError("请设置全部四个快捷键。")
     result={}
     for action,title in ACTIONS.items():
         name=settings[action]
@@ -33,6 +33,16 @@ def parse_keys(settings):
         result[binding]=action
     return result
 
+def upgrade_keys(settings):
+    if isinstance(settings,dict) and set(settings)==set(ACTIONS)-{"look_hotkey"}:
+        for n in (10,11,6,5):
+            name=f"Ctrl+Shift+F{n}"
+            if name not in settings.values():
+                settings=dict(settings,look_hotkey=name)
+                break
+    parse_keys(settings)
+    return settings
+
 def register_keys(user32,active,settings,initial=False):
     """Reuse existing registrations (including swaps). Reserve additions before dropping old keys."""
     wanted=parse_keys(settings)
@@ -41,7 +51,7 @@ def register_keys(user32,active,settings,initial=False):
     ids=set(active.values())
     for binding,action in wanted.items():
         if binding in active:continue
-        ident=next(i for i in range(1,7) if i not in ids)
+        ident=next(i for i in range(1,2*len(ACTIONS)+1) if i not in ids)
         mods,key=binding
         if user32.RegisterHotKey(None,ident,mods|0x4000,key):
             reserved[binding]=ident

@@ -219,7 +219,10 @@ def speak(cfg, text, cancel):
             for pos in range(0, size, 960):
                 if cancel.is_set():
                     return None
-                stream.write(block[pos:min(pos+960, size)])
+                chunk = block[pos:min(pos+960, size)]
+                if hasattr(cancel, "pulse"):
+                    cancel.pulse(chunk)
+                stream.write(chunk)
     finally:
         stopped.set()
         try:

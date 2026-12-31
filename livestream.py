@@ -40,14 +40,29 @@ class PublicQueue:
 
 class Stage:
     def __init__(self):
+        self._voice=None
         self._lock=threading.Lock();self._state={"mode":"idle","caption":"","speaker":"","expires":0,"character":False};self.server=None
     def set(self,mode="idle",caption="",speaker="",seconds=12,character=None):
         with self._lock:
+            self._voice=None
+            self._talk_end=time.monotonic()+max(1.5,min(6,len(caption)/8))
             self._state={"mode":mode if mode in STATES else "idle","caption":str(caption)[:180],"speaker":str(speaker)[:30],"expires":time.monotonic()+seconds if seconds else 0,"character":self._state["character"] if character is None else bool(character)}
+    def bind_voice(self,caption,token):
+        with self._lock:
+            if self._state["mode"]=="talk" and self._state["caption"]==caption[:180]:
+                self._voice=token
+
     def snapshot(self):
-        with self._lock:s=dict(self._state)
+        with self._lock:
+            s=dict(self._state)
+            talking=False
+            voice=self._voice
+            if s["mode"]=="talk" and s["caption"]:
+                talking=self._voice.active() if self._voice is not None else time.monotonic()<self._talk_end
+                if not talking:s["mode"]="idle"
         if s["expires"] and time.monotonic()>s["expires"]:
-            s.update(mode="idle",caption="",speaker="")
+            s.update(caption="",speaker="")
+            if not talking or voice is None:s["mode"]="idle"
         s.pop("expires",None);return s
     def start(self,port=8765):
         if self.server:return self.url

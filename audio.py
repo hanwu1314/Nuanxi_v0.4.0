@@ -40,6 +40,19 @@ class Recorder:
         except Exception: pass
         self.frames=[]
 
+class Playback(threading.Event):
+    """A cancellation token with a short activity window for queued PCM samples."""
+    until=0.0
+
+    def pulse(self,pcm):
+        samples=memoryview(pcm).cast("h")
+        if any(abs(v)>120 for v in samples):
+            self.until=time.monotonic()+0.18
+
+    def active(self):
+        return not self.is_set() and time.monotonic()<self.until
+
+
 class Speaker:
     def __init__(self):
         self.lock=threading.Lock()
@@ -70,6 +83,7 @@ class Speaker:
                 while not cancel.is_set():
                     chunk=w.readframes(1024)
                     if not chunk:break
+                    if hasattr(cancel,"pulse"):cancel.pulse(chunk)
                     stream.write(chunk)
     def stop(self):
         with self.lock:
