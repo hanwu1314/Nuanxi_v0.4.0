@@ -711,21 +711,34 @@ class App:
         ttk.Label(live,text="每12秒最多一条回复，60次/会话；舞台运行时私聊默认不朗读、不上字幕；可在对话页单独开启。OBS 浏览器源 640×480，声音由 Windows 系统输出。",wraplength=505,style="Muted.TLabel").pack(anchor="w")
     def toggle_character_default(self):
         self.character_var.set(True);self.toggle_character()
+    def load_action(self,name):
+        # Keep common states resident and at most four recent optional clips.
+        if name in self.actor_frames:
+            self.actor_frames[name]=self.actor_frames.pop(name)
+            return
+        try:
+            with Image.open(Path(__file__).parent/"assets"/"desktop"/(name+".png")) as im:
+                frames=[];ends=[];end=0
+                for f in ImageSequence.Iterator(im):
+                    frames.append(ImageTk.PhotoImage(desktop_frame(f, color_key=win.WINDOWS)))
+                    end+=max(0.016,float(f.info.get("duration",83))/1000)
+                    ends.append(end)
+        except (OSError,ValueError,SyntaxError,tk.TclError):
+            self.live_status.set(f"动作 {name} 读取失败，已回退到待机。")
+            return
+        self.actor_frames[name]=frames;self.actor_timing[name]=ends
+        if len(self.actor_frames)>10:
+            oldest=next(key for key in self.actor_frames if key not in self.common_actions)
+            del self.actor_frames[oldest],self.actor_timing[oldest]
+
+    common_actions=("idle","talk","think","happy","surprise","sleep")
+
     def toggle_character(self):
-        if self.character_var.get():
-            if not self.actor_frames:
-                try:
-                    for name in reactions.ACTIONS.values():
-                        with Image.open(Path(__file__).parent/"assets"/"desktop"/(name+".png")) as im:
-                            frames=[];ends=[];end=0
-                            for f in ImageSequence.Iterator(im):
-                                frames.append(ImageTk.PhotoImage(desktop_frame(f, color_key=win.WINDOWS)))
-                                end+=max(0.016,float(f.info.get("duration",83))/1000);ends.append(end)
-                            self.actor_frames[name]=frames;self.actor_timing[name]=ends
-                except Exception:
-                    self.actor_frames.clear();self.character_var.set(True);self.q_character=True;self.live_status.set("动作素材读取失败，已使用静态暖汐。");return
-            self.q_character=True
-        else:self.q_character=False
+        self.q_character=self.character_var.get()
+        if self.q_character and "idle" not in self.actor_frames:
+            self.load_action("idle")
+            if "idle" in self.actor_frames:
+                for name in self.common_actions[1:]:self.load_action(name)
         self.stage_update("idle")
     def preview_action(self):
         if self.busy or self.speaking or self.mic:
@@ -1033,6 +1046,7 @@ class App:
         if self.q_character and self.actor_frames:
             mode=self.pet_mode()
             if mode!=self.actor_mode:
+                self.load_action(mode)
                 self.actor_mode=mode;self.action_frame_start=time.monotonic()
             frames=self.actor_frames.get(mode) or self.actor_frames["idle"]
             from bisect import bisect_right

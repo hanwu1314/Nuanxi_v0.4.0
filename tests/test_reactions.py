@@ -25,6 +25,14 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(reactions.choose(self.reply("你好 [[mood:talk]]")), "")
         self.assertEqual(reactions.choose(self.reply("好呀")), "")
 
+    def test_interactions(self):
+        samples = {"早上好":"wave", "给你比个心":"heart", "伸个懒腰":"stretch",
+                   "翻书":"read", "开一局":"console", "合影":"photo",
+                   "加油":"cheer", "唱首歌":"sing"}
+        for text,mode in samples.items():
+            self.assertEqual(reactions.choose(text), mode)
+            self.assertEqual(reactions.choose(self.reply("好呀 [[mood:"+mode+"]]")), mode)
+
     def test_ambient(self):
         previous = None
         for _ in range(100):

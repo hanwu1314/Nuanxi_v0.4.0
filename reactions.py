@@ -5,16 +5,23 @@ import re
 ACTIONS = {"待机":"idle", "聊天":"talk", "庆祝":"happy", "受惊":"surprise",
            "思考":"think", "打瞌睡":"sleep", "喝奶茶":"boba", "整理头发":"hair",
            "害羞":"shy", "生气":"angry", "大笑":"laugh", "无语":"deadpan",
-           "探头偷看":"peek", "吃爆米花":"popcorn"}
+           "探头偷看":"peek", "吃爆米花":"popcorn",
+           "挥手问好":"wave", "双手比心":"heart", "伸懒腰":"stretch", "翻书":"read",
+           "玩掌机":"console", "拍照":"photo", "彩球应援":"cheer", "唱歌":"sing"}
 EXPRESSIONS = set(ACTIONS.values()) - {"idle", "talk"}
 PROMPT = ("回答末尾可附加一个符合语气的动作标记，例如 [[mood:shy]]。"
           "平常回答或 SILENCE 不加。可选动作 " +
           "、".join(k+"="+v for k,v in ACTIONS.items() if v in EXPRESSIONS))
 TAG = re.compile(r"\[\[mood\s*[:：]\s*([^\]]*)\]\]", re.I)
-RULES = (("laugh","哈哈|笑死|笑不活"), ("shy","害羞|脸红|不好意思啦"),
+RULES = (("heart","比心|比个心|爱你哟|爱你呀"), ("cheer","加油|冲鸭|冲呀|为你打气"),
+         ("wave","你好呀|嗨[！～，]|早上好|拜拜|明天见|欢迎回来"),
+         ("stretch","伸个?懒腰|活动一下筋骨"), ("read","翻书|看书|读书|翻一页"),
+         ("console","掌机|开一局|一起开黑"), ("photo","合影|拍张照|拍照留念"),
+         ("sing","唱首歌|唱歌|哼一曲"),
+         ("laugh","哈哈|笑死|笑不活"), ("shy","害羞|脸红|不好意思啦"),
          ("angry","气死我|气鼓鼓|哼！"), ("deadpan","无语|离谱|服了你"),
          ("boba","奶茶"), ("hair","理理头发|整理头发"), ("popcorn","爆米花|吃瓜"),
-         ("peek","偷看|探头|让我瞅瞅"), ("happy","太棒了|赢啦|恭喜|比个心"),
+         ("peek","偷看|探头|让我瞅瞅"), ("happy","太棒了|赢啦|恭喜"),
          ("surprise","吓死我|吓一跳|天哪"), ("sleep","晚安|困了"), ("think","让我想想"))
 
 
@@ -39,7 +46,7 @@ def choose(reply):
 
 
 def ambient(previous):
-    return random.choice([m for m in ("hair", "boba", "peek", "popcorn") if m != previous])
+    return random.choice([m for m in ("hair", "boba", "peek", "popcorn", "stretch", "read", "console") if m != previous])
 
 
 def delay():
