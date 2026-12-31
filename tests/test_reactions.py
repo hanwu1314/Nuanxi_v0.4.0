@@ -40,6 +40,15 @@ class ReactionTests(unittest.TestCase):
         self.assertNotIn("listen", reactions.EXPRESSIONS)
         self.assertEqual(reactions.choose(self.reply("好 [[mood:listen]]")), "")
 
+    def test_mouse_gestures(self):
+        self.assertTrue(reactions.MOUSE_ACTIONS.isdisjoint(reactions.EXPRESSIONS))
+        pat = reactions.HeadPat()
+        for x in (105, 120, 131, 129):
+            self.assertFalse(pat.move(x, 95, 0.1))
+        self.assertTrue(pat.move(109, 95, 0.5))
+        for x,y,t in [(140,96,1),(108,96,1.1),(145,96,3),(111,96,3.2),(114,151,3.3),(141,96,3.4)]:
+            self.assertFalse(pat.move(x,y,t))
+
     def test_ambient(self):
         previous = None
         for _ in range(100):

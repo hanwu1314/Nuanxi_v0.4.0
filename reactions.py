@@ -8,8 +8,10 @@ ACTIONS = {"待机":"idle", "聊天":"talk", "庆祝":"happy", "受惊":"surpris
            "探头偷看":"peek", "吃爆米花":"popcorn",
            "挥手问好":"wave", "双手比心":"heart", "伸懒腰":"stretch", "翻书":"read",
            "玩掌机":"console", "拍照":"photo", "彩球应援":"cheer", "唱歌":"sing",
-           "认真倾听":"listen", "点头":"nod", "摇头":"shake", "歪头疑惑":"puzzled"}
-EXPRESSIONS = set(ACTIONS.values()) - {"idle", "talk", "listen"}
+           "认真倾听":"listen", "点头":"nod", "摇头":"shake", "歪头疑惑":"puzzled",
+           "摸头":"pat", "被抓起":"lift", "拖动挣扎":"wiggle", "松手落地":"land"}
+MOUSE_ACTIONS = {"pat", "lift", "wiggle", "land"}
+EXPRESSIONS = set(ACTIONS.values()) - {"idle", "talk", "listen"} - MOUSE_ACTIONS
 PROMPT = ("回答末尾可附加一个符合语气的动作标记，例如 [[mood:shy]]。"
           "平常回答或 SILENCE 不加。可选动作 " +
           "、".join(k+"="+v for k,v in ACTIONS.items() if v in EXPRESSIONS))
@@ -55,3 +57,28 @@ def ambient(previous):
 
 def delay():
     return random.uniform(30, 120)
+
+class HeadPat:
+    """Detect a horizontal stroke and reversal in the local canvas head area."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.start = self.extreme = None
+        self.direction = 0
+
+    def move(self, x, y, now):
+        if not (100 <= x <= 161 and 79 <= y <= 119):
+            self.reset()
+            return False
+        if self.start is None or now - self.start > 1.2:
+            self.start, self.extreme, self.direction = now, x, 0
+        delta = x - self.extreme
+        if not self.direction and abs(delta) >= 13:
+            self.direction = 1 if delta > 0 else -1
+        if delta * self.direction > 0:
+            self.extreme = x
+        elif delta * self.direction <= -13:
+            self.reset()
+            return True
+        return False

@@ -98,6 +98,7 @@ class App:
         self.previous_idle=None;self.pending_expression=None
         self.auto_actions=tk.BooleanVar(value=self.settings.get("auto_actions",True))
         self.idle_actions=tk.BooleanVar(value=self.settings.get("idle_actions",True))
+        self.head_pat=reactions.HeadPat()
         self.seven=SevenChat(self)
         self.init_ui()
         self.seven.start()
@@ -216,6 +217,8 @@ class App:
         self.cv=tk.Canvas(r,width=w,height=h,bg=TRANS if win.WINDOWS else BG,highlightthickness=0)
         self.cv.pack()
         self.cv.bind("<ButtonPress-1>",self.pet_down); self.cv.bind("<B1-Motion>",self.pet_drag); self.cv.bind("<ButtonRelease-1>",self.pet_up)
+        self.cv.bind("<Motion>",self.pet_hover)
+        self.cv.bind("<Leave>",lambda _:self.head_pat.reset())
         self.cv.bind("<Button-3>",lambda _:self.open_panel())
         self.panel=tk.Toplevel(r); self.panel.title("暖汐")
         sw,sh=r.winfo_screenwidth(),r.winfo_screenheight()
@@ -965,19 +968,44 @@ class App:
     def toggle_demo(self):
         self.stop_watch();self.stop_live();self.demo=not self.demo;self.speech_ui.update_send()
         self.status.set("离线模拟已开启（不联网、不识别图像）" if self.demo else "离线模拟已关闭")
+    def pet_hover(self,e):
+        if self.drag_origin or self.busy or self.mic or self.speaking or time.monotonic()<self.action_until:
+            self.head_pat.reset()
+            return
+        if self.head_pat.move(e.x,e.y,time.monotonic()):
+            self.animate("pat")
+
     def pet_down(self,e):
+        self.head_pat.reset()
         self.drag_origin=(e.x_root,e.y_root,self.root.winfo_x(),self.root.winfo_y())
+        self.press_time=time.monotonic()
+        self.drag_distance=0
+
+    def hold_mode(self):
+        if not self.drag_origin:return ""
+        if self.drag_distance>=75:return "wiggle"
+        if self.drag_distance>=7 or time.monotonic()-self.press_time>=0.32:return "lift"
+        return ""
+
     def pet_drag(self,e):
-        if self.drag_origin:
-            x,y,a,b=self.drag_origin
-            self.root.geometry(f"+{max(0,a+e.x_root-x)}+{max(0,b+e.y_root-y)}")
+        if not self.drag_origin:return
+        x,y,a,b=self.drag_origin
+        dx,dy=e.x_root-x,e.y_root-y
+        self.drag_distance=max(self.drag_distance,abs(dx)+abs(dy))
+        if self.drag_distance>=7:
+            self.root.geometry(f"+{max(0,a+dx)}+{max(0,b+dy)}")
+
     def pet_up(self,e):
-        if self.drag_origin:
-            x,y,_,_=self.drag_origin
-            if abs(x-e.x_root)+abs(y-e.y_root)<7:
-                if self.panel.state()=="withdrawn": self.open_panel()
-                else:self.panel.withdraw()
+        if not self.drag_origin:return
+        self.pet_drag(e)
+        held=self.hold_mode()
         self.drag_origin=None
+        if held:
+            if not (self.mic or self.speaking or self.busy):
+                self.animate("land",duration=1.6)
+        elif self.panel.state()=="withdrawn":self.open_panel()
+        else:self.panel.withdraw()
+
     def apply_capture_protection(self):
         enabled=self.protect_capture.get()
         a=win.exclude_from_capture(self.root.winfo_id(),enabled and not self.obs_pet_capture.get())
@@ -1021,11 +1049,11 @@ class App:
         self.root.clipboard_clear();self.root.clipboard_append(self.status.get())
     def open_panel(self):
         self.panel.deiconify();self.panel.lift();win.exclude_from_capture(self.panel.winfo_id(),self.protect_capture.get())
-    def animate(self,mode,share=False,caption=None):
+    def animate(self,mode,share=False,caption=None,duration=3.2):
         self.actor_mode="";self.action_mode=mode
-        self.action_until=time.monotonic()+3.2
+        self.action_until=time.monotonic()+duration
         self.next_idle=self.action_until+reactions.delay()
-        if share:self.stage.react(mode,3.2,caption)
+        if share:self.stage.react(mode,duration,caption)
 
     def idle_tick(self,now):
         if now<self.next_idle:return
@@ -1039,6 +1067,7 @@ class App:
         if self.mic:return "listen"
         if self.speaking:return "talk" if self.local_speech_cancel.active() else "idle"
         if self.busy:return "peek" if self.job_kind=="capture" and self.auto_actions.get() else "think"
+        if held:=self.hold_mode():return held
         return self.action_mode if time.monotonic()<self.action_until else "idle"
 
     def draw_pet(self):
@@ -1166,6 +1195,7 @@ class App:
         if self.job_kind=="seven":self.seven.cancel()
         self.busy=False;self.job_kind="";self.job_deadline=0
     def cancel_current(self,detail="已取消等待、暂停陪看和公开弹幕回复。可重新打字或说话；已发送请求可能仍在处理。"):
+        self.drag_origin=None;self.head_pat.reset()
         old_kind=self.job_kind
         self.warm_cancel.set();self.warm_error=""
         self.local_runtime.close()
