@@ -14,7 +14,10 @@ video,#idleFallback{width:min(100%,640px);height:auto;min-height:0;max-height:78
 </main><script>
 const pet=document.getElementById('pet'),caption=document.getElementById('caption'),words=document.getElementById('words'),speaker=document.getElementById('speaker'),credit=document.getElementById('credit');
 const idleFallback=document.getElementById('idleFallback');
-let current='',character=true,connected=false,videoReady=false,lastAttempt=0;const allowed=new Set(['idle','think','talk','happy','surprise','sleep','boba','hair','shy','angry','laugh','deadpan','peek','popcorn','wave','heart','stretch','read','console','photo','cheer','sing','listen','nod','shake','puzzled','pat','lift','wiggle','land','hurt','cry','dream','yawn','nap','wake']);
+let current='',character=true,connected=false,videoReady=false,lastAttempt=0;const allowed=new Set(['idle','think','talk','happy','surprise','sleep','boba','hair','shy','angry','laugh','deadpan','peek','popcorn','wave','heart','stretch','read','console','photo','cheer','sing','listen','nod','shake','puzzled','pat','lift','wiggle','land','hurt','cry','dream','yawn' ,'nap','wake']);
+for(const doll of ['grok','kimi','doubao','minimax','glm','claude','chatgpt','gemini','qianwen']){
+  allowed.add('nap_'+doll);allowed.add('wake_'+doll);
+}
 function showIdentity(){
   pet.style.display=character&&connected&&videoReady?'block':'none';
   idleFallback.style.display=(!character||!connected||!videoReady)?'block':'none';

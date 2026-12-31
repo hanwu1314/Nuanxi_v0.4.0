@@ -96,6 +96,8 @@ class App:
         self.action_mode="idle";self.action_until=0;self.action_frame_start=0; self.actor_mode=""
         self.next_idle=time.monotonic()+reactions.delay()
         self.resting=False
+        self.doll=tk.StringVar(value=self.settings["sleep_doll"])
+        self.active_doll=None
         self.previous_idle=None;self.pending_expression=None
         self.auto_actions=tk.BooleanVar(value=self.settings.get("auto_actions",True))
         self.idle_actions=tk.BooleanVar(value=self.settings.get("idle_actions",True))
@@ -114,7 +116,7 @@ class App:
     def load_settings(self):
         default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"off","asr_backend_version":2,"stage_private_voice":False,"local_python":"","direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
         default.update(SPEECH_DEFAULTS)
-        default.update(interval_max=None,auto_actions=True,idle_actions=True,voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
+        default.update(sleep_doll="DeepSeek娘",interval_max=None,auto_actions=True,idle_actions=True,voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
         try:
             stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
             default.update({k:v for k,v in stored.items() if k in default})
@@ -130,6 +132,7 @@ class App:
             high=int(default["interval_max"] or min(300,low*2))
             if not low<high<=300:raise ValueError
         except (ValueError,TypeError,OverflowError):low,high=30,60
+        if default["sleep_doll"] not in reactions.DOLL_OPTIONS:default["sleep_doll"]="DeepSeek娘"
         default.update(interval=low,interval_max=high)
         default["chat_profiles"]=chat_profiles(default["chat_profiles"],default)
         try:default["voice_idle"]=check_idle(int(default["voice_idle"]))
@@ -152,7 +155,7 @@ class App:
         self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":bounds[0],"interval_max":bounds[1],"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":2,"stage_private_voice":self.stage_private_voice.get(),"local_python":self.local_python.get().strip(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
         self.settings["chat_profiles"]=chat_profiles(previous,self.settings)
         self.settings.update(speech_settings)
-        self.settings.update(auto_actions=self.auto_actions.get(),idle_actions=self.idle_actions.get())
+        self.settings.update(sleep_doll=self.doll.get(),auto_actions=self.auto_actions.get(),idle_actions=self.idle_actions.get())
         self.settings["hotkeys"]=dict(self.bindings)
         self.local_runtime.set_idle(self.read_idle())
         saved=self.write_settings()
@@ -325,6 +328,12 @@ class App:
         actions=ttk.Frame(chat);actions.grid(row=9,column=0,sticky="w")
         ttk.Checkbutton(actions,text="回复自动选动作",variable=self.auto_actions).pack(side="left")
         ttk.Checkbutton(actions,text="随机待机动作（30–120 秒）",variable=self.idle_actions).pack(side="left",padx=8)
+        toys=ttk.Frame(chat);toys.grid(row=10,column=0,sticky="ew",pady=(3,0))
+        ttk.Label(toys,text="睡觉玩偶").pack(side="left")
+        picker=ttk.Combobox(toys,textvariable=self.doll,state="readonly",values=reactions.DOLL_OPTIONS,width=14)
+        picker.pack(side="left",padx=6)
+        picker.bind("<<ComboboxSelected>>",self.save_doll)
+        ttk.Button(toys,text="预览玩偶",command=self.preview_doll).pack(side="left")
         self.add_log("暖汐","嗨！我是暖汐，给我接好 AI 接口，我就能陪你聊游戏啦。","pet")
         ttk.Checkbutton(game,text="允许七日杀聊天（本次运行）",variable=self.seven.enabled,command=self.seven.toggle).pack(anchor="w")
         ttk.Label(game,textvariable=self.seven.info,wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(2,5))
@@ -744,14 +753,32 @@ class App:
             if "idle" in self.actor_frames:
                 for name in self.common_actions[1:]:self.load_action(name)
         self.stage_update("idle")
+    def save_doll(self,event=None):
+        self.settings["sleep_doll"]=self.doll.get()
+        if self.write_settings():self.status.set("已保存睡觉玩偶，下次入睡时生效。")
+
+    def sleep_clip(self,mode):
+        if mode not in ("nap","wake"):return mode
+        if mode=="nap" or self.active_doll is None or not (self.action_mode=="nap" and (self.resting or self.doll.get()=="随机轮换")):
+            self.active_doll=reactions.pick_doll(self.doll.get(),self.active_doll)
+        return reactions.doll_clip(mode,self.active_doll)
+
+    def preview_doll(self):
+        if self.busy or self.speaking or self.mic:
+            self.status.set("请先结束对话，再预览玩偶。");return
+        self.end_rest()
+        self.action_label.set("睡觉")
+        self.preview_action()
+
     def preview_action(self):
         if self.busy or self.speaking or self.mic:
             self.status.set("请先结束对话，再播放动作。");return
         self.end_rest()
         mapping=reactions.ACTIONS
         mode=mapping.get(self.action_label.get(),"idle")
+        clip=self.sleep_clip(mode)
         self.action_mode=mode;self.action_until=time.monotonic()+6;self.actor_mode=""
-        self.stage_update(mode,seconds=6)
+        self.stage_update(clip,seconds=6)
         self.status.set("正在播放动作："+self.action_label.get())
     def stage_update(self,mode="idle",caption="",speaker="",seconds=12):
         self.private_stage_active=False
@@ -1054,10 +1081,11 @@ class App:
     def open_panel(self):
         self.panel.deiconify();self.panel.lift();win.exclude_from_capture(self.panel.winfo_id(),self.protect_capture.get())
     def animate(self,mode,share=False,caption=None,duration=3.2):
+        clip=self.sleep_clip(mode)
         self.actor_mode="";self.action_mode=mode
         self.action_until=time.monotonic()+duration
         self.next_idle=self.action_until+reactions.delay()
-        if share:self.stage.react(mode,duration,caption)
+        if share:self.stage.react(clip,duration,caption)
 
     def end_rest(self):
         if self.resting:
@@ -1092,7 +1120,7 @@ class App:
         if self.speaking:return "talk" if self.local_speech_cancel.active() else "idle"
         if self.busy:return "peek" if self.job_kind=="capture" and self.auto_actions.get() else "think"
         if held:=self.hold_mode():return held
-        return self.action_mode if time.monotonic()<self.action_until else "idle"
+        return reactions.doll_clip(self.action_mode,self.active_doll) if time.monotonic()<self.action_until else "idle"
 
     def draw_pet(self):
         if self.closed:return

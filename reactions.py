@@ -12,6 +12,24 @@ ACTIONS = {"待机":"idle", "聊天":"talk", "庆祝":"happy", "受惊":"surpris
            "摸头":"pat", "被抓起":"lift", "拖动挣扎":"wiggle", "松手落地":"land",
            "委屈":"hurt", "哭泣":"cry", "发呆":"dream", "打哈欠":"yawn",
            "睡觉":"nap", "醒来":"wake"}
+DOLLS = {"DeepSeek娘":"deepseek", "Grok娘":"grok", "Kimi娘":"kimi", "豆包娘":"doubao",
+         "MiniMax娘":"minimax", "GLM娘":"glm", "Claude娘":"claude", "ChatGPT娘":"chatgpt",
+         "Gemini娘":"gemini", "千问娘":"qianwen"}
+DOLL_OPTIONS = (*DOLLS, "随机轮换")
+DOLL_CLIPS = {mode+"_"+key for key in DOLLS.values() if key!="deepseek" for mode in ("nap","wake")}
+
+
+def pick_doll(label, previous=None):
+    if label=="随机轮换":
+        return random.choice([key for key in DOLLS.values() if key!=previous])
+    return DOLLS.get(label,"deepseek")
+
+
+def doll_clip(mode, key):
+    variant = f"{mode}_{key}"
+    return variant if variant in DOLL_CLIPS else mode
+
+
 MOUSE_ACTIONS = {"pat", "lift", "wiggle", "land"}
 EXPRESSIONS = set(ACTIONS.values()) - {"idle", "talk", "listen"} - MOUSE_ACTIONS
 PROMPT = ("回答末尾可附加一个符合语气的动作标记，例如 [[mood:shy]]。"

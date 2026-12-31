@@ -8,8 +8,8 @@ import json, threading, time, hmac, hashlib, uuid, urllib.request, urllib.parse,
 from core import NoRedirect
 
 ROOT=Path(__file__).resolve().parent
-from reactions import ACTIONS
-STATES=set(ACTIONS.values())
+from reactions import ACTIONS, DOLL_CLIPS
+STATES=set(ACTIONS.values()) | DOLL_CLIPS
 BILI="https://live-open.biliapi.com"
 MAX_PACKET=4*1024*1024
 

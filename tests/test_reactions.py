@@ -56,6 +56,19 @@ class ReactionTests(unittest.TestCase):
             self.assertEqual(reactions.choose(self.reply("嗯 [[mood:"+mode+"]]")),mode)
         self.assertEqual(reactions.choose("别哭啦，你受委屈了"), "")
 
+    def test_sleep_dolls(self):
+        self.assertEqual(len(reactions.DOLLS),10)
+        self.assertEqual(len(reactions.DOLL_CLIPS),18)
+        for label,key in reactions.DOLLS.items():
+            self.assertEqual(reactions.pick_doll(label),key)
+            self.assertNotEqual(reactions.pick_doll("随机轮换",key),key)
+            for mode in ("nap","wake"):
+                clip=reactions.doll_clip(mode,key)
+                stage=Stage()
+                stage.set(clip)
+                self.assertEqual(stage.snapshot()["mode"],clip)
+        self.assertEqual(reactions.doll_clip("nap","../bad"),"nap")
+
     def test_ambient(self):
         previous = None
         for _ in range(100):
