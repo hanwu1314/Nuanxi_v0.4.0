@@ -43,6 +43,11 @@ class CommentaryTests(unittest.TestCase):
         self.assertFalse(self.c.followup(1, self.cfg, 731))
         self.assertTrue(self.c.accept(self.line, 731, True))
 
+    def test_manual_questions_rotate_even_after_all_have_been_used(self):
+        replies = [self.c.accept(self.line, i, False) for i in range(2, 9)]
+        for i in range(4):
+            self.assertEqual(len(set(replies[i:i+4])), 4)
+
     def test_privacy_boundary(self):
         for i, value in enumerate((2, "other", "new", "OBS", True)):
             self.c.hint(self.scope, 5, True)

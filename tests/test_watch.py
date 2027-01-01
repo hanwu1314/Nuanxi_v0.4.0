@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import Mock, patch
 from app import App
+from game_buddy import Director
 
 
 class WatchTests(unittest.TestCase):
@@ -25,6 +26,10 @@ class WatchTests(unittest.TestCase):
     def test_deadline(self):
         a=App.__new__(App)
         a.closed=a.mic=a.quick_open=a.speaking=a.busy=a.demo=False
+        a.director=Director({})
+        a.game_state=Mock()
+        a.text=Mock()
+        a.text.get.return_value=""
         a.watching=True
         a.resting=False
         a.watch_count=a.bubble_until=a.job_deadline=0
