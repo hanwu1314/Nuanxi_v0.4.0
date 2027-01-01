@@ -2,7 +2,7 @@
 from pathlib import Path
 from sys import exit
 root=Path(__file__).resolve().parent
-required=['game_buddy.py','companion.py','reactions.py','app.py','launcher.py','core.py','audio.py','platform_win.py','hotkeys.py','livestream.py','stage.html','bailian_tts.py','speech_ui.py','voice_memory.py','seven_chat.py','standalone_voice.py','voice_worker.py','secret_store.py','memory_store.py','memory_ui.py','assets/idle-static.png','requirements.txt']
+required=['asr_words.py','game_buddy.py','companion.py','reactions.py','app.py','launcher.py','core.py','audio.py','platform_win.py','hotkeys.py','livestream.py','stage.html','bailian_tts.py','speech_ui.py','voice_memory.py','seven_chat.py','standalone_voice.py','voice_worker.py','secret_store.py','memory_store.py','memory_ui.py','assets/idle-static.png','requirements.txt']
 from reactions import DOLL_CLIPS
 for mode in [*DOLL_CLIPS,'idle','think','talk','happy','surprise','sleep','boba','hair','shy','angry','laugh','deadpan','peek','popcorn','wave','heart','stretch','read','console','photo','cheer','sing','listen','nod','shake','puzzled','pat','lift','wiggle','land','hurt','cry','dream','yawn','nap','wake']:
     required.extend([f'assets/hd/{mode}.webp',f'assets/{mode}.webm',f'assets/desktop/{mode}.png'])

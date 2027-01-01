@@ -7,6 +7,7 @@ import random
 import reactions
 import companion
 import game_buddy
+from asr_words import Lexicon
 import bailian_tts as bt
 from speech_ui import SpeechSettings, DEFAULTS as SPEECH_DEFAULTS
 from standalone_voice import (StandaloneVoice, VoiceConfig, find_python, find_tts_model,
@@ -101,6 +102,7 @@ class App:
         self.after_once=None; self.watch_range=(30,60); self.last_spoke=0
         self.settings=self.load_settings(); self.memory=MemoryStore(SETTING_PATH.parent/"memory.json"); self.frame=0; self.bubble="点我，陪你打游戏！"
         self.companion=companion.Companion(self.settings["companion"])
+        self.asr_words=Lexicon(SETTING_PATH.with_name("asr_words.json"))
         self.comments=companion.Commentary()
         self.director=game_buddy.Director(self.settings["game_buddy"])
         self.auto_job=self.silenced_job=None
@@ -1740,6 +1742,11 @@ class App:
         if private and not self.memory_private():
             self.finish_job()
             self.status.set("分享权限已改变，已取消本次语音提问。")
+            return
+        text=self.asr_words.correct(text)
+        if len(text)>1000:
+            self.finish_job()
+            self.status.set("纠错后文字超过 1000 字，未发送，请缩短语音或检查词典。")
             return
         if game_buddy.command(text):
             self.finish_job();self.game_command(text);return

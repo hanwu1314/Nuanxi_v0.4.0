@@ -4,6 +4,7 @@ from tkinter import ttk
 
 import bailian_tts as bt
 import secret_store
+import asr_words
 
 DEFAULTS = {"flash_voice":bt.VOICES[bt.FLASH], "plan_voice":bt.VOICES[bt.PLAN],
             "flash_workspace":"", "flash_region":"北京", "flash_rate":"1.0",
@@ -62,6 +63,7 @@ class SpeechSettings:
         ttk.Label(tab,text="开启后，按说话键录制的音频将发送给「接口设置」中的服务商，可能收费。百炼朗读密钥仅用于合成。",
                   wraplength=510,style="Muted.TLabel").pack(anchor="w",pady=5)
         ttk.Button(tab,text="保存识别设置",command=self.save).pack(anchor="w",pady=4)
+        self.editors=asr_words.setup(self.app,tab)
 
     def mic_changed(self,*_):
         a=self.app
