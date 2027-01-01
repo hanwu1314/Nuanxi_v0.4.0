@@ -36,6 +36,14 @@ class ASRWordsTests(unittest.TestCase):
         w.update("corrections","七日沙")
         self.assertEqual(Lexicon(self.path).correct("七日沙"),"七日沙")
 
+    def test_game_names_in_final_transcript(self):
+        for wrong,right in [("夕夕","汐汐"),("暖夕","暖汐"),("昔日杀","七日杀")]:
+            self.words.update("corrections", word=wrong, value=right)
+        for words in ("夕夕寒舞暖夕昔日杀","夕 夕寒舞暖 夕昔 日杀"):
+            self.assertEqual(self.words.correct_count("我测试一下纠错词典是否正确啊，"+words+"。"),
+                             ("我测试一下纠错词典是否正确啊，汐汐寒舞暖汐七日杀。",3))
+        self.assertEqual(self.words.correct_count("夕阳，除夕。"),("夕阳，除夕。",0))
+
     def test_validation(self):
         for word, value in (("",4),("七日杀",4),("违规",0),("空",6),("新词",True)):
             with self.assertRaises(ValueError):

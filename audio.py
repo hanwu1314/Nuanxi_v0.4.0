@@ -11,13 +11,15 @@ class Recorder:
         self.frames=[]
         self.started=0
         self.rate=16000
-    def start(self):
+    def start(self, feed=None):
         import sounddevice as sd
         self.frames=[]
         self.started=time.monotonic()
         def callback(indata,frames,time_info,status):
             # Hard cap on memory even if UI stalls.
-            if time.monotonic()-self.started <= 30: self.frames.append(bytes(indata))
+            if time.monotonic()-self.started <= 30:
+                if feed is None:self.frames.append(bytes(indata))
+                else:feed(bytes(indata))
         try:
             self.stream=sd.RawInputStream(samplerate=16000,channels=1,dtype="int16",callback=callback)
         except Exception:

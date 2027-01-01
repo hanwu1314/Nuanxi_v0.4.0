@@ -67,6 +67,8 @@ class Lexicon:
         self.patterns = [(hot_pattern(k), k) for k in self.hotwords]
         keys = sorted(self.corrections, key=len, reverse=True)
         self.errors = re.compile("|".join(map(re.escape, keys))) if keys else None
+        self.spaced = [(hot_pattern(k),self.corrections[k]) for k in keys
+                       if len(k)>1 and re.fullmatch(r"[\u4e00-\u9fff]+",k)]
 
     def update(self, kind, old=None, word=None, value=None):
         """Create, rename or delete exactly one entry. Commit before updating UI."""
@@ -98,25 +100,34 @@ class Lexicon:
         self._install(entries)
 
     def correct(self, text):
+        return self.correct_count(text)[0]
+
+    def correct_count(self, text):
         # At each position prefer the longest match. Explicit rules win ties.
         # Emit replacements directly so they cannot trigger another replacement.
         if not self.patterns and not self.errors:
-            return text
+            return text, 0
+        changes = 0
         output = []
         pos = 0
         while pos < len(text):
             match = self.errors.match(text, pos) if self.errors else None
             end = match.end() if match else pos
             value = self.corrections[match[0]] if match else ""
+            for pattern, word in self.spaced:
+                hit = pattern.match(text, pos)
+                if hit and hit.end() > end:
+                    end, value = hit.end(), word
             for pattern, word in self.patterns:
                 hit = pattern.match(text, pos)
                 if hit and hit.end() > end:
                     end, value = hit.end(), word
             if end == pos:
                 end, value = pos+1, text[pos]
+            if value != text[pos:end]:changes += 1
             output.append(value)
             pos = end
-        return "".join(output)
+        return "".join(output), changes
 
 
 class Editor:
@@ -203,6 +214,9 @@ def setup(app, parent):
             deepseek = urlsplit(app.endpoint.get().strip()).hostname == "api.deepseek.com"
         except ValueError:
             deepseek = False
+        if app.asr_backend.get()=="bailian_asr":
+            model.set("Qwen-Audio 3.1 ASR Flash Streaming · 开麦即向百炼发送音频和热词权重。纠错词典仅在本机处理最终结果。")
+            return
         name = "DeepSeek ASR（自动）" if deepseek else app.stt_model.get().strip() or "未指定模型"
         prefix = "当前识别" if app.asr_backend.get()=="cloud" else "录音已关闭，已配置"
         model.set(f"{prefix} · {name}\n热词在本地统一词内空格和英文大小写。当前接口不传权重，谐音请使用纠错词典。")

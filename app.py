@@ -7,6 +7,7 @@ import random
 import reactions
 import companion
 import game_buddy
+import bailian_asr as ba
 from asr_words import Lexicon
 import bailian_tts as bt
 from speech_ui import SpeechSettings, DEFAULTS as SPEECH_DEFAULTS
@@ -88,6 +89,7 @@ def fit_pet_size(percent,sw,sh):
 class App:
     def __init__(self,root,demo=False):
         self.root=root; self.demo=demo; self.events=queue.Queue()
+        self.asr_session=None;self.asr_context=None
         self.recorder=Recorder(); self.speaker=Speaker(); self.hotkeys=Hotkeys(self.events)
         self.local_runtime=StandaloneVoice();self.local_speech_cancel=threading.Event();self.local_speech_active=False;self.voice_panel=None
         self.meter=VoiceMemory();self.warm_cancel=threading.Event();self.warm_error=""
@@ -137,7 +139,7 @@ class App:
         try:
             stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
             default.update({k:v for k,v in stored.items() if k in default})
-            if not stored.get("asr_backend_version") or default["asr_backend"]!="cloud":
+            if not stored.get("asr_backend_version") or default["asr_backend"] not in ("cloud",ba.ROUTE):
                 default["asr_backend"]="off"
             default["asr_backend_version"]=2
             if default["tts_backend"] not in ("system","omni",bt.FLASH,bt.PLAN):
@@ -1495,6 +1497,7 @@ class App:
         self.busy=False;self.job_kind="";self.job_deadline=0
     def cancel_current(self,detail="已取消等待、暂停陪看和公开弹幕回复。可重新打字或说话；已发送请求可能仍在处理。"):
         self.end_rest()
+        self.drop_stream()
         self.drag_origin=None;self.head_pat.reset();self.stage_hold="";self.stage.react()
         old_kind=self.job_kind
         self.warm_cancel.set();self.warm_error=""
@@ -1691,8 +1694,36 @@ class App:
             try:self.job_event(jid,"got_reply",(Api(c).chat(history,text,**memargs),None,False,text))
             except Exception as e:self.job_event(jid,"failed",(str(e),None))
         threading.Thread(target=work,daemon=True).start()
+    def drop_stream(self):
+        session,self.asr_session=self.asr_session,None
+        self.asr_context=None
+        if session:session.cancel()
+
+    def abort_asr(self):
+        self.drop_stream()
+        if self.mic:
+            self.recorder.cancel();self.mic=False;self.miclabel.set("🎙 开始说话")
+        if self.job_kind=="asr":
+            self.job_id+=1;self.finish_job()
+        self.bubble="";self.bubble_until=0
+
+    def stream_result(self,session,event,value):
+        if session is not self.asr_session:return
+        if event=="preview":
+            if self.mic_private and self.memory_private():
+                self.status.set("百炼转写中 · "+value[-65:])
+            return
+        if event=="error" or self.mic or self.job_kind!="asr":
+            self.abort_asr()
+            self.status.set(value if event=="error" else "百炼识别提前结束，已取消。")
+            return
+        context=self.asr_context
+        self.asr_session=self.asr_context=None
+        self.recognized(self.job_id,(value,*context))
+
     def toggle_mic(self):
-        if self.asr_backend.get()!="cloud":
+        streaming=self.asr_backend.get()==ba.ROUTE
+        if self.asr_backend.get() not in ("cloud",ba.ROUTE):
             if self.mic:
                 self.recorder.cancel();self.mic=False;self.miclabel.set("🎙 开始说话")
             self.status.set("麦克风识别已关闭。需要时请在「语音设置」开启云端识别。")
@@ -1702,7 +1733,19 @@ class App:
         if self.mic:
             self.mic=False;self.miclabel.set("🎙 开始说话")
             try: wav=self.recorder.stop()
-            except Exception as e:self.status.set("录音设备错误，请检查麦克风。");return
+            except Exception:
+                self.drop_stream();self.status.set("录音设备错误，请检查麦克风。");return
+            if self.asr_session:
+                session=self.asr_session
+                try:c=self.snapshot_config()
+                except ValueError as e:
+                    self.drop_stream();self.status.set(str(e));return
+                jid=self.begin_job("asr",30)
+                self.private_job_id=jid if self.mic_private and self.memory_private() else None
+                self.asr_context=(c,self.target,self.watch_epoch,self.watching and c==self.approved_capture)
+                self.status.set("正在等待百炼最终转写…")
+                session.finish()
+                return
             if not wav:self.status.set("录音太短，未发送。");return
             if self.demo:self.status.set("离线模式不会上传语音。");return
             try:
@@ -1727,14 +1770,27 @@ class App:
         try:
             if not self.demo:
                 self.snapshot_config()
-            self.recorder.start()
-        except ValueError as e:self.status.set(str(e));self.open_panel();self.nb.select(2);return
-        except Exception:self.status.set("无法打开麦克风，请检查设备和 Windows 麦克风权限。");return
+            if streaming and not self.demo:
+                try:params=self.speech_ui.asr_config()
+                except ValueError as e:
+                    self.status.set(str(e));self.open_panel();self.nb.select(4);return
+                self.asr_session=ba.Session(*params,self.asr_words.hotwords,
+                    lambda *event:self.events.put(("asr_stream",event)))
+                self.recorder.start(self.asr_session.feed)
+                self.asr_session.start(self.recorder.rate)
+            else:self.recorder.start()
+        except ValueError as e:
+            self.drop_stream();self.recorder.cancel()
+            self.status.set(str(e));self.open_panel();self.nb.select(2);return
+        except Exception:
+            self.drop_stream();self.recorder.cancel()
+            self.status.set("无法打开麦克风，请检查设备和 Windows 麦克风权限。");return
         self.mic_doll=self.active_doll if self.resting and self.action_mode=="nap" else None
         self.action_until=0
         self.end_rest()
         self.mic_private=self.memory_private()
         self.mic=True;self.miclabel.set("● 停止并发送");self.status.set("正在录音（最多 30 秒）；再次按快捷键停止。")
+        if self.asr_session:self.status.set("百炼实时识别中，音频正在上传。再次按说话键结束。")
         self.bubble_say("我在听……")
     def recognized(self,jid,payload):
         text,c,target,epoch,watch=payload
@@ -1743,7 +1799,8 @@ class App:
             self.finish_job()
             self.status.set("分享权限已改变，已取消本次语音提问。")
             return
-        text=self.asr_words.correct(text)
+        text,changes=self.asr_words.correct_count(text)
+        self.speech_ui.mic_status.set(f"上次语音 · 本地纠正 {changes} 处")
         if len(text)>1000:
             self.finish_job()
             self.status.set("纠错后文字超过 1000 字，未发送，请缩短语音或检查词典。")
@@ -1754,7 +1811,7 @@ class App:
             self.finish_job()
             self.rest_request(text,voice=True)
             return
-        self.add_log("你（语音）",text,"you")
+        self.add_log("你（语音）"+(f" · 已纠正 {changes} 处" if changes else ""),text,"you")
         self.job_kind="chat";self.job_deadline=time.monotonic()+60
         self.status.set("语音识别成功，正在请求聊天模型…");self.private_stage("think")
         capture=bool(watch and epoch==self.watch_epoch and win.is_target_foreground(target))
@@ -1868,6 +1925,7 @@ class App:
                 if jid!=self.job_id:continue
             if kind.startswith("seven_"):self.seven.handle(kind,payload)
             elif kind=="text_hotkey":self.toggle_quick()
+            elif kind=="asr_stream":self.stream_result(*payload)
             elif kind=="mic_hotkey":self.toggle_mic()
             elif kind=="look_hotkey":self.look_hotkey()
             elif kind=="stop_hotkey":
@@ -1998,6 +2056,7 @@ class App:
         if self.hd_image:self.hd_image.close()
         self.seven.close()
         self.warm_cancel.set();self.meter.close()
+        self.drop_stream()
         self.closed=True;self.stop_watch();self.hotkeys.stop();self.recorder.cancel();self.stop_audio();self.local_runtime.close()
         for key in self.speech_ui.keys.values():key.set("")
         self.stop_live();self.stage.close();self.key.set("");self.root.destroy()
