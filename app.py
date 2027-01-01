@@ -5,6 +5,7 @@ from tkinter import font as tkfont
 from tkinter import ttk, messagebox, filedialog
 import random
 import reactions
+import companion
 import bailian_tts as bt
 from speech_ui import SpeechSettings, DEFAULTS as SPEECH_DEFAULTS
 from standalone_voice import (StandaloneVoice, VoiceConfig, find_python, find_tts_model,
@@ -22,7 +23,7 @@ from livestream import Stage, BiliClient, PublicQueue, Danmaku
 from PIL import Image, ImageTk, ImageSequence
 
 BG="#131F32"; PANEL="#1E2E46"; INK="#E7F1FF"; MUTE="#A7BBD2"; AQUA="#FFB17A"; ACCENT="#F9C659"; TRANS="#FF00FF"
-VERSION="0.4.0"
+VERSION="0.5.0"
 SETTING_PATH=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"WhaleBuddy"/"settings.json"
 
 CHAT_DEFAULTS = {
@@ -98,6 +99,8 @@ class App:
         self.look_permission=None;self.look_prompt=False
         self.after_once=None; self.watch_range=(30,60); self.last_spoke=0
         self.settings=self.load_settings(); self.memory=MemoryStore(SETTING_PATH.parent/"memory.json"); self.frame=0; self.bubble="点我，陪你打游戏！"
+        self.companion=companion.Companion(self.settings["companion"])
+        self.comments=companion.Commentary()
         self.bubble_until=0; self.bubble_public=False; self.drag_origin=None
         self.stage=Stage(); self.public=PublicQueue();self.bili=None;self.live_epoch=0;self.live_active=False
         self.public_pending=False;self.live_status=None;self.actor_frames={};self.actor_timing={}
@@ -125,7 +128,7 @@ class App:
     def load_settings(self):
         default={"endpoint":"https://api.deepseek.com","model":"deepseek-flash","stt_model":"DeepSeek ASR（自动）","interval":30,"openai_style":False,"voice":True,"asr_backend":"off","asr_backend_version":2,"stage_private_voice":False,"local_python":"","direct_tts_model":VoiceConfig().tts_model,"reference":"","ref_text":"","local_device":"auto","tts_backend":"system","voice_steps":16,"voice_speed":1.3,"voice_idle":25}
         default.update(SPEECH_DEFAULTS)
-        default.update(pet_percent=100,sleep_doll="DeepSeek娘",interval_max=None,auto_actions=True,idle_actions=True,voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
+        default.update(companion={},pet_percent=100,sleep_doll="DeepSeek娘",interval_max=None,auto_actions=True,idle_actions=True,voice_idle=BALANCED,hotkeys=dict(DEFAULT_KEYS),chat_profiles={})
         try:
             stored=json.loads(SETTING_PATH.read_text(encoding="utf-8"))
             default.update({k:v for k,v in stored.items() if k in default})
@@ -165,6 +168,7 @@ class App:
         self.settings={"endpoint":self.endpoint.get().strip(),"model":self.model.get().strip(),"stt_model":self.stt_model.get().strip(),"interval":bounds[0],"interval_max":bounds[1],"openai_style":self.openai_style.get(),"voice":self.voice.get(),"asr_backend":self.asr_backend.get(),"asr_backend_version":2,"stage_private_voice":self.stage_private_voice.get(),"local_python":self.local_python.get().strip(),"direct_tts_model":self.direct_tts_model.get(),"reference":self.reference.get(),"ref_text":self.ref_text.get(),"local_device":self.local_device.get(),"tts_backend":self.tts_backend.get(),"voice_steps":self.voice_steps.get(),"voice_speed":self.voice_speed.get(),"voice_idle":self.voice_idle.get()}
         self.settings["chat_profiles"]=chat_profiles(previous,self.settings)
         self.settings.update(speech_settings)
+        self.settings["companion"]=dict(self.companion.options)
         self.settings.update(pet_percent=self.pet_percent,sleep_doll=self.doll.get(),auto_actions=self.auto_actions.get(),idle_actions=self.idle_actions.get())
         self.settings["hotkeys"]=dict(self.bindings)
         self.local_runtime.set_idle(self.read_idle())
@@ -317,6 +321,7 @@ class App:
         self.memory_reason=""
         self.reply_entry=None
         self.memory_panel=MemoryPanel(mem,self.memory,self.status,self.memory_notice,self.memory_changed)
+        companion.setup(self)
         self.refresh_memory_notice()
         chat.grid_columnconfigure(0,weight=1);chat.grid_rowconfigure(1,weight=1)
         ttk.Label(chat,textvariable=self.key_hint,style="Muted.TLabel",wraplength=550).grid(row=0,column=0,sticky="ew",pady=(0,8))
@@ -910,6 +915,9 @@ class App:
     def suspend_private_output(self):
         # When changing from private to a shared surface, clear an existing private
         # bubble/voice and prevent in-flight private replies from being delivered.
+        self.comments.reset()
+        self.companion.topic=""
+        self.companion.follow=None
         if not self.bubble_public:
             self.bubble="";self.bubble_until=0
             if self.speaking and not self.public_speaking:
@@ -1020,6 +1028,8 @@ class App:
             if secret_store.scope(previous)==secret_store.scope(self.previous_endpoint):return
         except ValueError:pass
         # Never send old provider credentials or transcript context to a new provider.
+        self.comments.reset()
+        self.companion.topic=""
         self.key.set("");self.history.clear();self.speech_ui.last=""
         self.stop_watch();self.stop_live()
         self.status.set("接口已切换：输入该服务的 Key，或点击“读取”。")
@@ -1118,6 +1128,8 @@ class App:
             return
         if self.head_pat.move(e.x*100/self.pet_percent,e.y*100/self.pet_percent,time.monotonic()):
             self.end_rest()
+            self.companion.engage(time.monotonic())
+            self.companion.feel("亲近",time.monotonic())
             self.animate("pat",True)
 
     def pet_down(self,e):
@@ -1199,6 +1211,7 @@ class App:
         self.panel.state("normal");self.panel.deiconify();self.panel.lift()
         win.exclude_from_capture(self.panel.winfo_id(),self.protect_capture.get())
     def animate(self,mode,share=False,caption=None,duration=3.2):
+        self.companion.follow=None
         clip=self.sleep_clip(mode)
         self.actor_mode="";self.action_mode=mode
         self.action_until=time.monotonic()+duration
@@ -1213,6 +1226,19 @@ class App:
             self.next_idle=time.monotonic()+reactions.delay()
 
     def idle_tick(self,now):
+        c=self.companion
+        self.comments.expire(now)
+        hour=time.localtime().tm_hour
+        reason=c.nudge(self,now,hour)
+        mood=c.current(now) if self.memory_private() else "公开陪伴"
+        self.companion_state.set(f"心情 · {mood}     主动聊天 · {reason}")
+        if c.follow and (not self.idle_actions.get() or self.busy or self.speaking
+                         or self.quick_open or self.mic or self.drag_origin):
+            c.follow=None
+        if c.follow and now>=self.action_until:
+            self.previous_idle=c.follow
+            self.animate(c.follow,True,duration=6.4)
+            return
         if self.resting:
             if (not self.idle_actions.get() or self.busy or self.speaking or self.mic
                     or self.quick_open or self.drag_origin):
@@ -1229,8 +1255,9 @@ class App:
         self.next_idle=now+reactions.delay()
         if (not self.idle_actions.get() or self.busy or self.speaking or self.mic
                 or self.quick_open or now<self.action_until or self.drag_origin):return
-        self.previous_idle=reactions.ambient(self.previous_idle)
+        self.previous_idle,follow=c.action(self.previous_idle,now,hour,self.memory_private())
         self.animate(self.previous_idle,True,duration=3.2 if self.previous_idle=="yawn" else random.choice((6.4,9.6)))
+        c.follow=follow
         self.resting=self.previous_idle=="yawn"
 
     def pet_mode(self):
@@ -1299,6 +1326,10 @@ class App:
         self.logbox.configure(state="disabled");self.logbox.see("end")
     def clear_chat(self):
         if self.busy: return
+        self.comments.reset()
+        self.companion.topic=self.companion.last=""
+        self.companion.until=0
+        self.companion.engage(time.monotonic())
         self.history.clear();self.speech_ui.last=""
         self.logbox.configure(state="normal");self.logbox.delete("1.0","end");self.logbox.configure(state="disabled")
     def refresh_windows(self):
@@ -1380,6 +1411,7 @@ class App:
         self.begin_capture(False)
     def begin_job(self,kind,seconds):
         self.reply_entry=None
+        self.companion.follow=None
         self.end_rest()
         self.action_until=0;self.stage.react();self.pending_expression=None
         self.job_id+=1;self.job_kind=kind;self.job_deadline=time.monotonic()+seconds;self.busy=True
@@ -1401,6 +1433,9 @@ class App:
             self.recorder.cancel();self.mic=False;self.miclabel.set("🎙 开始说话")
         if self.speaking:
             self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
+        self.companion.topic=""
+        self.companion.paused=True
+        self.companion.follow=None
         # Suspend background tasks so they cannot immediately prevent a manual retry.
         self.stop_watch();self.stop_live()
         self.bubble="";self.bubble_until=0;self.action_until=0
@@ -1438,7 +1473,10 @@ class App:
             self.stop_watch();self.status.set("接口或凭据已改变，请重新确认陪看。");return
         target=self.target; old=self.last_thumb; epoch=self.watch_epoch
         publish=bool(auto and self.share_game.get() and self.stage.server); public_epoch=self.live_epoch
-        history=[] if publish or not self.memory_private() else self.history[-10:]
+        # Never mix personal chat with screen commentary, even for manual captures.
+        scope=(target,c.endpoint,c.model,self.memory_block(),publish)
+        self.refresh_memory_notice()
+        hint=self.comments.hint(scope,time.monotonic(),auto)
         jid=self.begin_job("capture",60); self.status.set("检查游戏画面…")
         def work():
             try:
@@ -1452,8 +1490,8 @@ class App:
                     self.job_event(jid,"capture_skip",(epoch,"已取消发送。"));return
                 prompt=("这是当前游戏的一张截图。只在画面有明确有意思或值得提醒的内容时说一句，否则输出 SILENCE。" if auto else "请用一句话描述这张游戏截图中最值得注意的内容，像陪玩的伙伴一样。")
                 self.job_event(jid,"capture_sent",(epoch,thumb,auto))
-                reply=Api(c).chat(history,prompt,jpeg=jpeg,proactive=auto,public=publish)
-                self.job_event(jid,"got_reply",(reply,epoch,True,None,publish,public_epoch))
+                reply=Api(c).chat([],prompt+hint,jpeg=jpeg,proactive=auto,public=publish)
+                self.job_event(jid,"got_reply",(reply,epoch,True,None,publish,public_epoch,auto,scope))
             except Exception as e:self.job_event(jid,"failed",(str(e),epoch))
         threading.Thread(target=work,daemon=True).start()
     def send_text(self):
@@ -1492,6 +1530,9 @@ class App:
         reason=self.memory_block()
         if self.mic and reason:self.mic_private=False
         if self.memory_reason!=reason:
+            self.companion.follow=None
+            self.comments.reset()
+            self.companion.topic=""
             self.memory_reason=reason
             self.memory_result=""
         if self.memory.load_error:
@@ -1509,7 +1550,7 @@ class App:
             note=f"长期记忆 · {len(d['entries'])} 条 · {mode}"
         if self.memory_notice.get()!=note:self.memory_notice.set(note)
 
-    def prepare_memory(self,text,source,private,*,recall=True,with_image=False):
+    def prepare_memory(self,text,source,private,*,recall=True,with_image=False,config=None):
         # Retrieve before recording so this very question cannot become its own answer.
         self.refresh_memory_notice()
         context=self.memory.context(text) if private and recall and not with_image else {}
@@ -1523,7 +1564,17 @@ class App:
         elif with_image:
             self.memory_result+=" · 带图提问不调用记忆"
         self.refresh_memory_notice()
-        return {"memory":context} if context else {}
+        args={"memory":context} if context else {}
+        if private:
+            c=self.companion
+            now=time.monotonic()
+            c.listen(text,now)
+            if c.options["emotion"] and not with_image:
+                args["companion_mood"]=companion.MOODS[c.current(now)][0]
+            if config and not with_image:
+                line=c.topic or self.comments.followup(self.target,config,now)
+                if line:args["previous_line"]=line
+        return args
 
     def remember_reply(self,reply):
         pending=self.reply_entry
@@ -1548,7 +1599,7 @@ class App:
         self.plan_job=jid if plan else None
         private=self.memory_private();self.private_job_id=jid if private else None
         history=self.history[-10:] if private and not test else []
-        memargs={} if test else self.prepare_memory(text,"text",private)
+        memargs={} if test else self.prepare_memory(text,"text",private,config=c)
         if test:
             self.memory_result="测试聊天接口 · 不保存或调用记忆"
             self.refresh_memory_notice()
@@ -1614,7 +1665,7 @@ class App:
         self.status.set("语音识别成功，正在请求聊天模型…");self.private_stage("think")
         capture=bool(watch and epoch==self.watch_epoch and win.is_target_foreground(target))
         # Archive immediately on the UI thread, even when chat subsequently fails.
-        memargs=self.prepare_memory(text,"voice",private,with_image=capture)
+        memargs=self.prepare_memory(text,"voice",private,with_image=capture,config=c)
         history=self.history[-10:] if private and not capture else []
         def work():
             try:
@@ -1796,16 +1847,30 @@ class App:
                     self.status.set(detail[:280]);self.add_log("系统",detail[:280],"notice");self.bubble_say("连接遇到点问题，看看控制台。")
             elif kind=="got_reply":
                 reply,epoch,visual,usertext=payload[:4];self.finish_job()
-                private_game=not (len(payload)==6 and payload[4] and payload[5]==self.live_epoch)
+                private_game=not (len(payload)>=6 and payload[4] and payload[5]==self.live_epoch)
                 if epoch is not None and epoch!=self.watch_epoch:continue
                 if usertext and getattr(self,"private_job_id",None)==self.job_id and not self.memory_private():
                     self.status.set("已取消私聊回复：输出分享权限发生变化。请重新提问。");continue
                 if visual and not self.watching:self.approved_capture=None
+                if visual and len(payload)==8:
+                    auto,scope=payload[6:]
+                    if (self.comments.scope!=scope or scope[3]!=self.memory_block()
+                            or (payload[4] and private_game)):
+                        self.status.set("分享状态已改变，已丢弃本次画面评论。")
+                        continue
+                    if reply:
+                        reply=self.comments.accept(reply,time.monotonic(),auto)
+                        if reply:self.companion.topic=""
+                        if not reply:
+                            self.status.set("刚说过类似的话，这次安静陪看。")
+                            continue
                 self.status.set("已完成" if reply else "没什么需要提醒的，继续安静陪玩。")
                 if reply and usertext and self.voice.get() and self.stage.server is not None and not self.stage_private_voice.get():
                     self.status.set("已收到聊天回复；OBS 舞台开启，私聊朗读已暂停。可在对话页勾选恢复。")
                 if reply:
                     if usertext and self.private_job_id==self.job_id and getattr(self,"test_job",None)!=self.job_id:
+                        self.comments.pending=None
+                        self.companion.topic=""
                         self.remember_reply(reply)
                         self.history.extend([{"role":"user","content":usertext},{"role":"assistant","content":reply}])
                         self.history=self.history[-10:]

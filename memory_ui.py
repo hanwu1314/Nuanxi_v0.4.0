@@ -15,7 +15,7 @@ class MemoryPanel:
         if notice is not None:
             ttk.Label(parent,textvariable=notice,style="Muted.TLabel",wraplength=520).pack(anchor="w",pady=3)
         ttk.Checkbutton(parent,text="启用长期记忆（私聊时将相关记忆发送到聊天接口）",variable=self.enabled,command=self.save).pack(anchor="w")
-        ttk.Checkbutton(parent,text="学习明确的喜好、称呼和说话习惯",variable=self.auto,command=self.save).pack(anchor="w")
+        ttk.Checkbutton(parent,text="学习明确的喜好、称呼、说话习惯、计划和游戏进度",variable=self.auto,command=self.save).pack(anchor="w")
         ttk.Checkbutton(parent,text="保存我的私聊文字和语音转写",variable=self.archive,command=self.save).pack(anchor="w")
         self.extra=[]
         for text,var in (("同时保存暖汐的私聊回复，仅供本地查看",self.replies),

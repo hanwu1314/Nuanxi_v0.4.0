@@ -1,4 +1,5 @@
 """User-controlled local memory. Only user text is eligible for future prompts."""
+from datetime import date, timedelta
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,8 @@ LIMIT = 3000
 MAX_TEXT = 1000
 SOURCE = {"voice":"语音", "text":"打字", "manual":"手动"}
 INDICATORS = (
+    ("计划", ("打算","计划","准备","目标","下次","接下来","约好")),
+    ("进度", ("进度","玩到","打到","建好","通关","完成","第几天","基地")),
     ("称呼", ("名字", "我叫", "叫我", "称呼", "昵称", "外号", "我是谁", "喊我")),
     ("喜好", ("喜欢", "爱好", "偏好", "最爱", "爱玩", "常玩", "讨厌", "不爱")),
     ("说话方式", ("说话", "语气", "回答", "回复", "风格")),
@@ -33,7 +36,15 @@ def classify(text):
         return KINDS[1]
     if re.match(r"^(?:记住.+|我(?:最|很|比较|特别|平时|一般|经常|非常|不)?(?:喜欢|爱玩|常玩|习惯|讨厌|爱好|叫|的名字(?:是|叫)|的昵称|最爱|一般玩|平时玩|常用))", phrase):
         return KINDS[0]
+    if re.match(r"^(?:我|我们)(?:今天|明天|下次|已经|刚刚|刚|现在)?(?:计划|打算|准备|的目标是|玩到|打到|建好|通关|完成了).+", phrase):
+        return KINDS[0]
     return None
+
+
+def _day(query):
+    match = re.search(r"前天|昨天|今天",query)
+    if match:
+        return (date.today()-timedelta(days={"今天":0,"昨天":1,"前天":2}[match[0]])).isoformat()
 
 
 def _terms(text):
@@ -144,6 +155,7 @@ class MemoryStore:
     def search(self,query=""):
         with self.lock:
             q = query.strip().casefold()
+            q = _day(q) if q in ("昨天","今天","前天") else q
             return [dict(e) for e in self.data["entries"] if not q or q in " ".join((
                 e["text"],e["kind"],e["date"],SOURCE.get(e.get("source"),""),
                 e.get("reply",""),"仅本地" if e.get("local_only") else "")).casefold()]
@@ -213,10 +225,20 @@ class MemoryStore:
             words, topics = _terms(q), _topics(q)
             recent = bool(re.search(r"(?:上次|之前|刚才|最近|上一句|刚刚).{0,8}(?:聊|说|提|谈|问)|聊过什么|说过什么",q))
             scored = []
+            when = _day(q) if recent or re.search("聊|进度|说过|玩到|做了|打到|记录",q) else None
+            named = False
             for idx,e in enumerate(self.data["entries"]):
                 if e.get("local_only") or SECRET.search(e["text"]):
                     continue
+                if when and not e["date"].startswith(when):
+                    continue
                 t = e["text"].casefold()
+                if e["kind"]!=KINDS[2] and re.search(r"^(?:汐汐|暖汐|请|你|记住|以后|改成|，|。|\s)*(?:喊我|叫我|称呼我|我的昵称是)", t):
+                    if named:
+                        continue
+                    named = True
+                if e["kind"]==KINDS[2] and not recent and re.search(r"[?？]|(?:吗|呢|什么|怎么)[。！]?$",t):
+                    continue
                 if e["kind"]==KINDS[2] and not recent and t==q:
                     continue
                 score = 2*len(words & _terms(t)) + 5*len(topics & _topics(t))
@@ -226,8 +248,10 @@ class MemoryStore:
                     score += 1
                 elif recent:
                     score += 4
+                if when or recent:
+                    score += max(0, 12-idx) + 1
                 if score:
                     scored.append((score,-idx,e))
             scored.sort(key=lambda x:(x[0],x[1]),reverse=True)
-            facts = [{"kind":e["kind"],"text":e["text"][:300]} for _,_,e in scored[:6]]
+            facts = [{"date":e["date"],"kind":e["kind"],"text":e["text"][:300]} for _,_,e in scored[:6]]
             return {"persona":self.data["persona"],"memories":facts}
