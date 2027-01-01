@@ -106,7 +106,7 @@ LINES = {
     "关心": ("我在这儿。想聊就喊我，安静待着也行。", "要不要一起歇会儿？我陪你。"),
     "好奇": ("如果换你设计游戏，你会加什么奇怪的道具？", "我有点好奇，你玩游戏最爱囤什么？"),
 }
-DEFAULTS = dict(emotion=True, initiative=True, routine=True, night=True, minutes=12)
+DEFAULTS = dict(emotion=True, initiative=True, routine=True, naps=True, night=True, minutes=12)
 
 
 class Companion:
@@ -125,6 +125,7 @@ class Companion:
         self.last = ""
         self.topic = ""
         self.follow = None
+        self.next_nap = time.monotonic() + random.uniform(30, 45)*60
         self.engage(time.monotonic())
 
     def engage(self, now):
@@ -152,12 +153,14 @@ class Companion:
 
     def action(self, previous, now, hour, private):
         self.follow = None
+        if self.options["naps"] and now >= self.next_nap:
+            return "yawn", None
         if self.options["routine"] and random.random() < .6:
             mood = self.current(now) if private else "平静"
             pair = MOODS[mood][1:]
             if mood == "平静":
                 pair = random.choice([pair, ("boba", "hair"), ("console", "stretch"),
-                                      ("yawn", None) if hour >= 22 or hour < 7 else ("peek", "photo")])
+                                      ("dream", "stretch") if hour >= 22 or hour < 7 else ("peek", "photo")])
             if previous != pair[0]:
                 return pair
         return reactions.ambient(previous), None
@@ -211,6 +214,7 @@ def setup(app):
     flags = {}
     for key, title in (("emotion", "心情随聊天和摸头变化，影响私聊语气和动作（20 分钟后平复）"),
                        ("routine", "待机时自主安排连续动作（需开启随机待机动作）"),
+                       ("naps", "自然小睡 3–5 分钟，醒来后至少 45 分钟再睡"),
                        ("initiative", "空闲时主动搭话，只发本地文字，不调用接口或语音"),
                        ("night", "夜间不主动搭话（23 点至次日 8 点）")):
         flags[key] = tk.BooleanVar(value=c.options[key])
@@ -240,5 +244,9 @@ def setup(app):
         c.engage(time.monotonic())
     ttk.Button(page, text="保存陪伴设置", command=save, style="Accent.TButton").pack(fill="x", pady=8)
     ttk.Button(page, text="恢复主动聊天并重新计时", command=resume).pack(fill="x")
+    controls = ttk.Frame(page)
+    controls.pack(fill="x", pady=(10, 0))
+    for title in ("睡觉", "起床"):
+        ttk.Button(controls, text=title, command=lambda t=title: app.rest_request(t)).pack(side="left", expand=True, fill="x")
     ttk.Label(page, style="Muted.TLabel", wraplength=490, justify="left",
-              text="间隔随机延长最多一半。没有回应就不再追问，每小时最多三次。紧急停止或取消等待后需手动恢复。分享、陪看和输入时不会插话。\n\n看图会参考同一窗口最近 12 分钟的评论，自动陪看跳过相似内容。清空对话或退出后忘记。长期记忆仍由「记忆/人格」独立控制。").pack(anchor="w", pady=14)
+              text="打字或按语音快捷键说「汐汐，睡觉」「汐汐，起床」。主动叫睡不限时，聊天、摸头或拖动也能唤醒。\n\n主动聊天间隔随机延长最多一半。没有回应就不再追问，每小时最多三次。紧急停止或取消等待后需手动恢复。分享、陪看和输入时不会插话。\n\n看图会参考同一窗口最近 12 分钟的评论，自动陪看跳过相似内容。清空对话或退出后忘记。长期记忆仍由「记忆/人格」独立控制。").pack(anchor="w", pady=14)

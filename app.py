@@ -107,7 +107,7 @@ class App:
         self.q_character=False;self.public_speaking=False;self.private_stage_active=False
         self.action_mode="idle";self.action_until=0;self.action_frame_start=0; self.actor_mode=""
         self.next_idle=time.monotonic()+reactions.delay()
-        self.resting=False
+        self.resting=False;self.manual_nap=False;self.mic_doll=None
         self.doll=tk.StringVar(value=self.settings["sleep_doll"])
         self.active_doll=None
         self.previous_idle=None;self.pending_expression=None
@@ -532,7 +532,7 @@ class App:
         if len(text)>1000:self.quick_status.set("最多输入 1000 字。");return "break"
         if self.busy or self.mic:
             self.quick_status.set("其他任务处理中，请稍后再发。输入已保留。");return "break"
-        if self.speech_ui.read_command(text):
+        if self.rest_request(text) or self.speech_ui.read_command(text):
             self.close_quick(clear=True);return "break"
         try:
             if not self.demo:self.snapshot_config()
@@ -796,6 +796,7 @@ class App:
         if im is not None:
             try:
                 while elapsed>=self.hd_until:
+                    if self.hd_index==im.n_frames-1 and reactions.single_duration(mode):break
                     self.hd_index=(self.hd_index+1)%im.n_frames
                     im.seek(self.hd_index);im.load()
                     self.hd_until+=max(.016,im.info.get("duration",83)/1000)
@@ -897,8 +898,10 @@ class App:
         mapping=reactions.ACTIONS
         mode=mapping.get(self.action_label.get(),"idle")
         clip=self.sleep_clip(mode)
-        self.action_mode=mode;self.action_until=time.monotonic()+6;self.actor_mode=""
-        self.stage_update(clip,seconds=6)
+        self.companion.follow=None
+        duration=reactions.single_duration(mode) or 6
+        self.action_mode=mode;self.action_until=time.monotonic()+duration;self.actor_mode=""
+        self.stage_update(clip,seconds=duration)
         self.status.set("正在播放动作："+self.action_label.get())
     def stage_update(self,mode="idle",caption="",speaker="",seconds=12):
         self.private_stage_active=False
@@ -1213,14 +1216,51 @@ class App:
     def animate(self,mode,share=False,caption=None,duration=3.2):
         self.companion.follow=None
         clip=self.sleep_clip(mode)
+        duration=reactions.single_duration(mode) or duration
         self.actor_mode="";self.action_mode=mode
         self.action_until=time.monotonic()+duration
         self.next_idle=self.action_until+reactions.delay()
         if share:self.stage.react(clip,duration,caption)
 
+    def rest_request(self,text,voice=False):
+        command=reactions.rest_command(text)
+        if not command:return False
+        if self.busy or self.mic:
+            self.status.set("请等待当前任务结束再切换睡眠。")
+            return False
+        if self.speaking:
+            self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
+        self.pending_expression=None
+        self.companion.engage(time.monotonic())
+        self.companion.topic=""
+        self.comments.pending=None
+        self.add_log("你（语音）" if voice else "你",text,"you")
+        if command=="nap":
+            self.resting=self.manual_nap=True
+            if self.after_once is not None:self.stop_watch()
+            if self.action_mode!="nap" or self.action_until<=time.monotonic():
+                self.animate("nap",True,duration=math.inf)
+            else:
+                self.action_until=self.next_idle=math.inf
+                self.stage.react(reactions.doll_clip("nap",self.active_doll),math.inf)
+            line="好呀，我抱着玩偶睡啦，要起床就喊我～"
+        else:
+            if voice and self.mic_doll:
+                self.active_doll=self.mic_doll
+                self.action_mode="nap"
+            self.resting=self.manual_nap=True
+            self.animate("wake",True)
+            line="醒啦醒啦！我在这儿～"
+        self.add_log("暖汐",line,"pet")
+        self.bubble_say(line)
+        self.status.set("正在休息，叫我起床即可唤醒。" if command=="nap" else "汐汐醒啦。")
+        return True
+
     def end_rest(self):
         if self.resting:
-            self.resting=False
+            self.resting=self.manual_nap=False
+            self.companion.next_nap=time.monotonic()+random.uniform(45,65)*60
+            self.companion.engage(time.monotonic())
             self.action_until=0
             self.stage.react()
             self.next_idle=time.monotonic()+reactions.delay()
@@ -1240,12 +1280,12 @@ class App:
             self.animate(c.follow,True,duration=6.4)
             return
         if self.resting:
-            if (not self.idle_actions.get() or self.busy or self.speaking or self.mic
-                    or self.quick_open or self.drag_origin):
+            if ((not self.manual_nap and (not self.idle_actions.get() or not c.options["naps"])) or self.busy or self.speaking or self.mic
+                    or self.drag_origin):
                 self.end_rest()
             elif now>=self.action_until:
                 if self.action_mode=="yawn":
-                    self.animate("nap",True,duration=9.6)
+                    self.animate("nap",True,duration=random.uniform(180,300))
                 elif self.action_mode=="nap":
                     self.animate("wake",True)
                 else:
@@ -1255,6 +1295,8 @@ class App:
         self.next_idle=now+reactions.delay()
         if (not self.idle_actions.get() or self.busy or self.speaking or self.mic
                 or self.quick_open or now<self.action_until or self.drag_origin):return
+        if self.watching or self.live_active or self.after_once or self.text.get().strip() or now<self.bubble_until:
+            c.next_nap=max(c.next_nap,now+60)
         self.previous_idle,follow=c.action(self.previous_idle,now,hour,self.memory_private())
         self.animate(self.previous_idle,True,duration=3.2 if self.previous_idle=="yawn" else random.choice((6.4,9.6)))
         c.follow=follow
@@ -1286,7 +1328,9 @@ class App:
             frames=self.actor_frames.get(mode) or self.actor_frames["idle"]
             from bisect import bisect_right
             ends=self.actor_timing.get(mode) or self.actor_timing["idle"]
-            idx=bisect_right(ends,(time.monotonic()-self.action_frame_start)%ends[-1])
+            elapsed=time.monotonic()-self.action_frame_start
+            position=elapsed if reactions.single_duration(mode) else elapsed%ends[-1]
+            idx=min(len(ends)-1,bisect_right(ends,position))
             if self.pet_percent==100:
                 photo=frames[idx];cy=133
                 if self.hd_image:self.hd_image.close()
@@ -1456,7 +1500,7 @@ class App:
         if self.bubble_until and now>self.bubble_until:self.bubble="";self.bubble_until=0
         self.statusline.set((f"画面 ON {self.watch_count}/60 · {max(0,math.ceil(now-self.next_scan))} 秒" if self.watching else "画面 OFF")+"   |   "+("录音 ON" if self.mic else "麦克风 OFF")+("   |   离线模拟" if self.demo else ""))
         if self.mic and now-self.recorder.started>=30:self.toggle_mic()
-        if self.watching and not self.busy and not self.mic and not self.speaking and not self.quick_open and now>=self.next_scan:
+        if self.watching and not self.resting and not self.busy and not self.mic and not self.speaking and not self.quick_open and now>=self.next_scan:
             if self.watch_count>=60:self.stop_watch();self.status.set("已达每次陪看 60 次请求上限。")
             else:
                 self.schedule_scan()
@@ -1501,7 +1545,7 @@ class App:
             self.status.set("正在处理其他任务；输入已保留。可点“取消等待”后重发。");return
         if self.speaking:
             self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
-        if self.speech_ui.read_command(text):
+        if self.rest_request(text) or self.speech_ui.read_command(text):
             self.text.delete(0,"end");return
         try:
             if not self.demo:self.snapshot_config()
@@ -1648,6 +1692,7 @@ class App:
             self.recorder.start()
         except ValueError as e:self.status.set(str(e));self.open_panel();self.nb.select(2);return
         except Exception:self.status.set("无法打开麦克风，请检查设备和 Windows 麦克风权限。");return
+        self.mic_doll=self.active_doll if self.resting and self.action_mode=="nap" else None
         self.action_until=0
         self.end_rest()
         self.mic_private=self.memory_private()
@@ -1659,6 +1704,10 @@ class App:
         if private and not self.memory_private():
             self.finish_job()
             self.status.set("分享权限已改变，已取消本次语音提问。")
+            return
+        if reactions.rest_command(text):
+            self.finish_job()
+            self.rest_request(text,voice=True)
             return
         self.add_log("你（语音）",text,"you")
         self.job_kind="chat";self.job_deadline=time.monotonic()+60

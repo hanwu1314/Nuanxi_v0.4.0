@@ -80,11 +80,31 @@ class ReactionTests(unittest.TestCase):
         with patch("livestream.time.monotonic",return_value=stage._started+stage._pages.duration-0.1):
             self.assertTrue(stage.snapshot()["page"].endswith("最后一句。"))
 
+    def test_sleep_commands(self):
+        for line in ("汐汐，睡觉！","暖汐去睡吧","西西，快去睡一会儿","睡觉","汐汐，休息一下"):
+            self.assertEqual(reactions.rest_command(line),"nap",line)
+        for line in ("汐汐起床啦","醒醒","西西，快醒来！","起来啦"):
+            self.assertEqual(reactions.rest_command(line),"wake",line)
+        for line in ("我去睡觉了","你想睡觉吗","我刚起床","不要去睡觉","醒醒？","睡觉的动画叫什么","晚安"):
+            self.assertFalse(reactions.rest_command(line),line)
+
+    def test_single_cycle(self):
+        from pathlib import Path
+        from PIL import Image, ImageSequence
+        assets=Path(reactions.__file__).parent/"assets"/"desktop"
+        for mode in (*reactions.SINGLE,"wake_grok"):
+            with Image.open(assets/(mode+".png")) as im:
+                duration=sum(f.info["duration"] for f in ImageSequence.Iterator(im))/1000
+            self.assertAlmostEqual(reactions.single_duration(mode),duration,delta=.02)
+        for mode in ("idle","nap_grok","nap","talk"):
+            self.assertIsNone(reactions.single_duration(mode))
+
     def test_ambient(self):
         previous = None
         for _ in range(100):
             mode = reactions.ambient(previous)
             self.assertNotEqual(mode, previous)
+            self.assertNotIn(mode, ("nap","yawn","sleep"))
             self.assertTrue(8 <= reactions.delay() <= 20)
             previous = mode
 

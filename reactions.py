@@ -30,6 +30,27 @@ def doll_clip(mode, key):
     return variant if variant in DOLL_CLIPS else mode
 
 
+# Match the native duration of the non-looping desktop and stage clips.
+SINGLE = {"happy":2.0, "surprise":2.0, "land":1.6, "wake":3.2, "yawn":3.2, "stretch":3.2}
+
+
+def single_duration(mode):
+    return SINGLE.get(mode.split("_",1)[0])
+
+
+def rest_command(text):
+    """Only direct commands, never a question, negation or personal sleep report."""
+    if re.search(r"[?？]", text):
+        return ""
+    phrase = re.sub(r"[\s，,。.!！、~～：:]+", "", text)
+    phrase = re.sub(r"^(?:汐汐|暖汐|西西|小汐|溪溪|熙熙|希希|暖熙)?(?:请你|请|你)?(?:快点|快|该)?", "", phrase)
+    if re.fullmatch(r"(?:去)?(?:睡觉|睡一会儿?|睡一觉|睡吧|休息一下|休息一会儿?|休息|睡个觉)(?:了|啦|吧|呀|啊|哦|喽|咯|嘛)*", phrase):
+        return "nap"
+    if re.fullmatch(r"(?:起床|醒醒|醒来|起来|睡醒|别睡了|不要睡了)(?:了|啦|吧|呀|啊|哦|喽|咯|嘛)*", phrase):
+        return "wake"
+    return ""
+
+
 MOUSE_ACTIONS = {"pat", "lift", "wiggle", "land"}
 EXPRESSIONS = set(ACTIONS.values()) - {"idle", "talk", "listen"} - MOUSE_ACTIONS
 PROMPT = ("回答末尾可附加一个符合语气的动作标记，例如 [[mood:shy]]。"
@@ -111,7 +132,7 @@ def choose(reply):
 
 
 def ambient(previous):
-    return random.choice([m for m in ("hair", "boba", "peek", "popcorn", "stretch", "read", "console", "dream", "yawn") if m != previous])
+    return random.choice([m for m in ("hair", "boba", "peek", "popcorn", "stretch", "read", "console", "dream") if m != previous])
 
 
 def delay():

@@ -25,6 +25,7 @@ function showIdentity(){
 function hideCaption(){words.textContent='';speaker.textContent='暖汐';caption.style.visibility='hidden';}
 function loadMode(n){
   current=n;videoReady=false;lastAttempt=Date.now();showIdentity();
+  pet.loop=!['happy','surprise','land','wake','yawn','stretch'].includes(n.split('_')[0]);
   pet.src='/assets/'+n+'.webm';pet.play().catch(()=>{});
 }
 pet.addEventListener('playing',()=>{videoReady=true;showIdentity()});
@@ -37,7 +38,7 @@ function apply(s){
   let n=allowed.has(s.mode)?s.mode:'idle';
   if(character){
     if(current!==n||(pet.error&&Date.now()-lastAttempt>2500))loadMode(n);
-    else if(pet.paused)pet.play().catch(()=>{});
+    else if(pet.paused&&!pet.ended)pet.play().catch(()=>{});
   }else{pet.pause();current='';videoReady=false;}
   showIdentity();
   words.textContent=s.page??s.caption??'';words.style.whiteSpace='pre-line';speaker.textContent=s.speaker?('回复 '+s.speaker):'暖汐';caption.style.visibility=s.caption?'visible':'hidden';

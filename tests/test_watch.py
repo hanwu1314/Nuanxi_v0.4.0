@@ -26,6 +26,7 @@ class WatchTests(unittest.TestCase):
         a=App.__new__(App)
         a.closed=a.mic=a.quick_open=a.speaking=a.busy=a.demo=False
         a.watching=True
+        a.resting=False
         a.watch_count=a.bubble_until=a.job_deadline=0
         a.watch_range=(30,60)
         for name in ("root","status","statusline","live_tick","idle_tick","refresh_memory_notice",

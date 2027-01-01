@@ -88,6 +88,15 @@ class CompanionTests(unittest.TestCase):
         c.listen("谢谢", 1205)
         self.assertEqual(c.current(1206), "平静")
 
+    def test_nap_schedule(self):
+        c = Companion({})
+        c.next_nap = 3000
+        for i in range(100):
+            self.assertNotEqual(c.action(None, i, 23, True)[0], "yawn")
+        self.assertEqual(c.action(None, 3000, 23, True), ("yawn", None))
+        c.options["naps"] = False
+        self.assertNotEqual(c.action(None, 4000, 23, True)[0], "yawn")
+
     def test_schedule(self):
         c = Companion({"minutes":2})
         c.engage(0)
