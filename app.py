@@ -107,7 +107,7 @@ class App:
         self.asr_words=Lexicon(SETTING_PATH.with_name("asr_words.json"))
         self.comments=companion.Commentary()
         self.director=game_buddy.Director(self.settings["game_buddy"])
-        self.auto_job=self.silenced_job=None
+        self.auto_job=self.silenced_job=self.watch_speech_id=None
         self.bubble_until=0; self.bubble_public=False; self.drag_origin=None
         self.stage=Stage(); self.public=PublicQueue();self.bili=None;self.live_epoch=0;self.live_active=False
         self.public_pending=False;self.live_status=None;self.actor_frames={};self.actor_timing={}
@@ -387,6 +387,7 @@ class App:
         ttk.Button(timer,text="保存间隔",command=self.save_bounds).pack(side="left",padx=6)
         ttk.Label(game,text="仅在画面有明显变化时请求模型；最多 60 次 / 每次开关会话。模型判断不值得评论时保持安静。",wraplength=505,style="Muted.TLabel").pack(anchor="w",pady=(4,10))
         game_buddy.setup(self,game)
+        ttk.Label(game,text="点击开启或说「开启陪看」即允许将选中的前台游戏画面发送给当前聊天接口，可能计费。叫汐汐睡觉会停止陪看。",wraplength=510,style="Muted.TLabel").pack(anchor="w",pady=4)
         ttk.Button(game,textvariable=self.watchlabel,style="Accent.TButton",command=self.toggle_watch).pack(fill="x",pady=5)
         ttk.Button(game,textvariable=self.look_label,command=self.once).pack(fill="x",pady=5)
         ttk.Button(game,text="停止陪看 / 取消待截图",command=self.stop_watch).pack(fill="x",pady=5)
@@ -538,12 +539,12 @@ class App:
     def submit_quick(self,event=None):
         text=self.quick_text.get().strip()
         if not text:return "break"
-        if self.game_command(text):
+        if self.game_command(text) or self.rest_request(text):
             self.close_quick(clear=True);return "break"
         if len(text)>1000:self.quick_status.set("最多输入 1000 字。");return "break"
         if self.busy or self.mic:
             self.quick_status.set("其他任务处理中，请稍后再发。输入已保留。");return "break"
-        if self.rest_request(text) or self.speech_ui.read_command(text):
+        if self.speech_ui.read_command(text):
             self.close_quick(clear=True);return "break"
         try:
             if not self.demo:self.snapshot_config()
@@ -1236,6 +1237,8 @@ class App:
     def rest_request(self,text,voice=False):
         command=reactions.rest_command(text)
         if not command:return False
+        if command=="nap":
+            self.stop_watch()
         if self.busy or self.mic:
             self.status.set("请等待当前任务结束再切换睡眠。")
             return False
@@ -1248,13 +1251,12 @@ class App:
         self.add_log("你（语音）" if voice else "你",text,"you")
         if command=="nap":
             self.resting=self.manual_nap=True
-            if self.after_once is not None:self.stop_watch()
             if self.action_mode!="nap" or self.action_until<=time.monotonic():
                 self.animate("nap",True,duration=math.inf)
             else:
                 self.action_until=self.next_idle=math.inf
                 self.stage.react(reactions.doll_clip("nap",self.active_doll),math.inf)
-            line="好呀，我抱着玩偶睡啦，要起床就喊我～"
+            line="陪看关啦，我抱着玩偶睡了，醒来见～"
         else:
             if voice and self.mic_doll:
                 self.active_doll=self.mic_doll
@@ -1398,12 +1400,16 @@ class App:
     def target_changed(self,_=None):
         self.stop_watch(); i=self.combo.current()
         self.target=self.targets[i] if 0<=i<len(self.targets) else None
-    def consent(self,hotkey=False):
+    def capture_config(self):
         if not self.protect_capture.get():self.status.set("请先恢复防截图保护，再开启游戏陪看。");return False
-        if not self.target: self.status.set("请先选择游戏窗口。");return False
+        if not self.target: self.status.set("请先在游戏陪看页选择游戏窗口。");return False
         if self.demo:self.status.set("离线体验不会获取或分析游戏画面。");return False
         try: c=self.snapshot_config()
         except ValueError as e:self.status.set(str(e));return False
+        return c
+    def consent(self,hotkey=False):
+        c=self.capture_config()
+        if not c:return False
         note="本次运行中，每次按「看一眼」快捷键会发送一张该窗口的画面。停止陪看或紧急停止可撤销。\n" if hotkey else ""
         if not messagebox.askyesno("开启画面权限",note+f"仅在以下窗口处于前台时，截取其可见客户区并发往：\n{self.target.title}\n{c.endpoint}\n\n图像仅驻留内存，不保存本地。接口方仍可能保留请求并计费。确认开启？",parent=self.panel): return None
         return c
@@ -1413,18 +1419,30 @@ class App:
             self.status.set("请等待单次查看完成，或先取消待截图。");return
         try:bounds=self.watch_bounds()
         except ValueError as e:self.status.set(str(e));return
-        approved=self.consent()
+        approved=self.capture_config()
         if not approved:return
+        self.end_rest()
         self.approved_capture=approved
         self.director.start()
         self.watching=True;self.watch_epoch+=1;self.watch_count=0;self.last_thumb=None
         self.watch_range=bounds;self.schedule_scan()
-        self.watchlabel.set("暂停自动陪看");self.status.set("已启用；切回已选游戏才开始观察。");self.panel.withdraw()
+        self.watchlabel.set("停止自动陪看");self.status.set("已启用；切回已选游戏才开始观察。");self.panel.withdraw()
     def game_command(self,text):
         command=game_buddy.command(text)
         if not command:return False
+        if command=="stop":
+            self.stop_watch()
+            self.bubble_say("自动陪看已停止。")
+            return True
+        if command=="start":
+            if not self.watching:self.toggle_watch()
+            else:
+                self.director.quiet_until=0
+                self.status.set("自动陪看已开启。")
+            self.bubble_say("自动陪看已开启。" if self.watching else self.status.get())
+            return True
         if not self.watching:
-            self.status.set("自动陪看未开启。请先选择窗口并授权，口令不会开启截图。")
+            self.status.set("自动陪看未开启。选择游戏窗口后可说「开启陪看」。")
             return True
         if command=="pause":
             self.director.quiet_until=time.monotonic()+300
@@ -1437,7 +1455,17 @@ class App:
             self.status.set("已恢复自动陪看，按随机间隔继续观察。")
         return True
 
+    def interrupt_watch_job(self):
+        # Don't let a pending automatic observation block a voice command.
+        if self.job_kind=="capture":
+            self.job_id+=1
+            self.finish_job()
+        if self.speaking and self.speech_id==self.watch_speech_id:
+            self.speech_id+=1
+            self.speaking=self.public_speaking=False
+            self.stop_audio()
     def stop_watch(self):
+        self.interrupt_watch_job()
         self.last_thumb=None
         self.look_permission=None
         self.watching=False;self.next_scan=0;self.approved_capture=None;self.watch_epoch+=1;self.watchlabel.set("开启自动陪看")
@@ -1580,13 +1608,13 @@ class App:
     def send_text(self):
         text=self.text.get().strip()
         if not text:return
-        if self.game_command(text):
+        if self.game_command(text) or self.rest_request(text):
             self.text.delete(0,"end");return
         if self.busy or self.mic:
             self.status.set("正在处理其他任务；输入已保留。可点“取消等待”后重发。");return
         if self.speaking:
             self.speech_id+=1;self.speaking=False;self.public_speaking=False;self.stop_audio()
-        if self.rest_request(text) or self.speech_ui.read_command(text):
+        if self.speech_ui.read_command(text):
             self.text.delete(0,"end");return
         try:
             if not self.demo:self.snapshot_config()
@@ -1765,6 +1793,7 @@ class App:
                 except Exception as e:self.job_event(jid,"failed",(str(e),None))
             threading.Thread(target=work,daemon=True).start()
             return
+        if self.watching:self.interrupt_watch_job()
         if self.busy or self.speaking:
             self.status.set("请等当前回复结束，或点静音。");return
         try:
@@ -1947,7 +1976,6 @@ class App:
                 if self.voice_panel:self.direct_status.set(payload)
             elif kind=="voice_error":
                 sid,msg,preview=payload
-                if sid==self.speech_id:self.pending_expression=None
                 if sid==self.speech_id:
                     self.speech_ui.status.set(msg)
                     self.status.set(msg);self.add_log("语音",msg,"notice")
@@ -2009,6 +2037,11 @@ class App:
                 if epoch is not None and epoch!=self.watch_epoch:continue
                 if usertext and getattr(self,"private_job_id",None)==self.job_id and not self.memory_private():
                     self.status.set("已取消私聊回复：输出分享权限发生变化。请重新提问。");continue
+                if usertext and not reply and getattr(reply,"mood",""):
+                    if self.private_stage_active:self.stage_update("idle")
+                    if self.auto_actions.get():self.animate(reply.mood,self.share_private.get())
+                    self.status.set("收到表情动作，无朗读文字。")
+                    continue
                 if visual and not self.watching:self.approved_capture=None
                 if visual and len(payload)==8:
                     auto,scope=payload[6:]
@@ -2019,6 +2052,12 @@ class App:
                     if (self.comments.scope!=scope or scope[3]!=self.memory_block()
                             or (payload[4] and private_game)):
                         self.status.set("分享状态已改变，已丢弃本次画面评论。")
+                        continue
+                    if not reply and getattr(reply,"mood",""):
+                        if self.auto_actions.get():
+                            share=bool(payload[4] and self.watching and self.share_game.get() and self.stage.server)
+                            self.animate(reply.mood,share)
+                            self.status.set("已播放表情动作。")
                         continue
                     if reply:
                         self.comments.expire(time.monotonic())
@@ -2050,6 +2089,7 @@ class App:
                     elif usertext:self.private_stage("talk",reply)
                     self.show_reply(reply,public=publish,interactive=bool(usertext),
                                     explicit=bool(usertext and self.plan_job==self.job_id and self.speech_ui.plan_action()))
+                    if visual and self.speaking:self.watch_speech_id=self.speech_id
     def close(self):
         if self.zoom_pending:
             self.root.after_cancel(self.zoom_pending);self.save_size()

@@ -20,6 +20,19 @@ class ReactionTests(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(reply)), "哈哈")
         self.assertEqual(self.reply("SILENCE [[mood:shy]]", public=True), "")
 
+    def test_game_tags(self):
+        line="补给箱就在脚边，这草长得比箱子还气派。"
+        reply=self.reply("[[laugh]]"+line+" [[laugh]]",jpeg=b"demo",proactive=True)
+        self.assertEqual(reply,line)
+        self.assertEqual(reply.mood,"laugh")
+        self.assertEqual(self.reply("【【受惊】】好险！").mood,"surprise")
+        self.assertEqual(self.reply("看，[[mood:happy]]赢了！"),"看，赢了！")
+        only=self.reply("[[surprise]]",jpeg=b"demo",proactive=True,public=True)
+        self.assertFalse(only)
+        self.assertEqual(only.mood,"surprise")
+        self.assertFalse(self.reply("SILENCE [[laugh]]",proactive=True))
+        self.assertEqual(reactions.parse("[[bad_action]]测试"),("测试",""))
+
     def test_fallback_and_validation(self):
         self.assertEqual(reactions.choose(self.reply("哈哈 [[mood:unknown]]")), "laugh")
         self.assertEqual(reactions.choose(self.reply("你好 [[mood:talk]]")), "")
@@ -81,7 +94,7 @@ class ReactionTests(unittest.TestCase):
             self.assertTrue(stage.snapshot()["page"].endswith("最后一句。"))
 
     def test_sleep_commands(self):
-        for line in ("汐汐，睡觉！","暖汐去睡吧","西西，快去睡一会儿","睡觉","汐汐，休息一下"):
+        for line in ("汐汐，睡觉！","暖汐去睡吧","西西，快去睡一会儿","睡觉","汐汐，休息一下","汐汐，你先去睡觉吧，等我找到好东西再叫你。","暖汐你先抱着玩偶睡一会儿觉吧","你去睡觉吧，别看了"):
             self.assertEqual(reactions.rest_command(line),"nap",line)
         for line in ("汐汐起床啦","醒醒","西西，快醒来！","起来啦"):
             self.assertEqual(reactions.rest_command(line),"wake",line)

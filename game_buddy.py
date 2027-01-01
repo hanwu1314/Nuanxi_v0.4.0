@@ -41,10 +41,14 @@ def topic(text):
 
 def command(text):
     phrase = re.sub(r"[\s，。,.！!～~]", "", text)
-    phrase = re.sub(r"^(?:汐汐|暖汐|西西|溪溪|希希)(?:请)?", "", phrase)
+    phrase = re.sub(r"^(?:汐汐|暖汐|西西|溪溪|希希|夕夕|暖夕)?(?:请你|请|你)?(?:帮我)?", "", phrase)
+    if re.fullmatch(r"(?:开启|打开|开始|启动|恢复|继续)(?:自动)?(?:游戏)?陪看(?:吧|啦)?",phrase):
+        return "start"
+    if re.fullmatch(r"(?:停止|关闭|关掉|结束|取消|暂停)(?:自动)?(?:游戏)?陪看(?:吧|了)?|(?:别|不用)(?:再)?陪看了",phrase):
+        return "stop"
     if phrase in ("暂停吐槽", "安静五分钟", "安静5分钟", "暂停陪看五分钟"):
         return "pause"
-    if phrase in ("继续吐槽", "恢复吐槽", "恢复陪看"):
+    if phrase in ("继续吐槽", "恢复吐槽"):
         return "resume"
     return ""
 
@@ -176,4 +180,4 @@ def setup(app, parent):
     for title in ("安静五分钟", "继续吐槽"):
         ttk.Button(row, text=title, command=lambda t=title: app.game_command(t)).pack(side="left", expand=True, fill="x")
     ttk.Label(parent, style="Muted.TLabel", wraplength=510,
-              text="也可打字或按语音键说「汐汐，安静五分钟」「继续吐槽」。暂停期间不自动截图，手动看一眼仍可用。发言间隔不会加快随机观察。").pack(anchor="w", pady=4)
+              text="打字或按语音键说「开启陪看」「停止陪看」「安静五分钟」「继续吐槽」。暂停期间不自动截图，手动看一眼仍可用。发言间隔不会加快随机观察。").pack(anchor="w", pady=4)

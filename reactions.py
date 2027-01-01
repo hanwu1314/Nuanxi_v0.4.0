@@ -43,8 +43,17 @@ def rest_command(text):
     if re.search(r"[?？]", text):
         return ""
     phrase = re.sub(r"[\s，,。.!！、~～：:]+", "", text)
-    phrase = re.sub(r"^(?:汐汐|暖汐|西西|小汐|溪溪|熙熙|希希|暖熙)?(?:请你|请|你)?(?:快点|快|该)?", "", phrase)
-    if re.fullmatch(r"(?:去)?(?:睡觉|睡一会儿?|睡一觉|睡吧|休息一下|休息一会儿?|休息|睡个觉)(?:了|啦|吧|呀|啊|哦|喽|咯|嘛)*", phrase):
+    phrase = re.sub(r"^(?:汐汐|暖汐|西西|小汐|溪溪|熙熙|希希|暖熙|夕夕|暖夕)?(?:请你|请|你)?(?:现在|可以)?(?:先|快点|快|该|赶紧|乖乖)*", "", phrase)
+    nap = (r"(?:(?:不用陪看了|停止陪看|关闭陪看|别看了|别陪看了)你?先?)?"
+           r"(?:去)?(?:抱着(?:你的|小)?(?:玩偶|娃娃))?(?:去)?"
+           r"(?:睡觉|睡一会儿?觉?|睡会儿?觉?|睡一觉|睡吧|休息一下|休息一会儿?|休息会儿?|休息|睡个觉|睡了)"
+           r"(?:去|了|啦|吧|呀|啊|哦|喽|咯|嘛)*"
+           r"(?:(?:不用陪看|停止陪看|关闭陪看|别陪看|别看|不用看|别再陪看)了?|等我叫你(?:再起来|再起床)?|有事(?:我)?再叫你|晚安)?")
+    # The second clause often tells her when the player will call her back.
+    trailing = re.split(r"[，,。！!；;]", text.strip("，,。！!；; "))
+    if len(trailing)>1 and re.match(r"^(?:等我|等会|等下|待会|我等|有事|一会|找到|有好东西|我叫你|我再叫你)", trailing[-1].strip()):
+        return rest_command("，".join(trailing[:-1])) if len(trailing)<=6 else ""
+    if re.fullmatch(nap, phrase):
         return "nap"
     if re.fullmatch(r"(?:起床|醒醒|醒来|起来|睡醒|别睡了|不要睡了)(?:了|啦|吧|呀|啊|哦|喽|咯|嘛)*", phrase):
         return "wake"
@@ -56,7 +65,8 @@ EXPRESSIONS = set(ACTIONS.values()) - {"idle", "talk", "listen"} - MOUSE_ACTIONS
 PROMPT = ("回答末尾可附加一个符合语气的动作标记，例如 [[mood:shy]]。"
           "平常回答或 SILENCE 不加。可选动作 " +
           "、".join(k+"="+v for k,v in ACTIONS.items() if v in EXPRESSIONS))
-TAG = re.compile(r"\[\[mood\s*[:：]\s*([^\]]*)\]\]", re.I)
+TAG = re.compile(r"(?:\[\[|【【|［［)\s*(?:(?:mood|emotion|action|表情|动作)\s*[:：=]\s*)?"
+                 r"([^\]\n】］]{1,64}?)(?:\]\]|】】|］］)", re.I)
 RULES = (("cry", "呜呜呜|我都哭了|我忍不住哭|我好想哭"),
          ("hurt", "我好委屈|我有点委屈|汐汐委屈|我委屈巴巴"),
          ("dream", "我在发呆|发会儿呆|我走神了"), ("yawn", "打个?哈欠|哈欠～"),
@@ -119,9 +129,16 @@ class Pages:
 
 def parse(text):
     text=clean_caption(text)
-    suffix = TAG.search(text)
-    mood = suffix[1].strip().lower() if suffix else ""
-    return TAG.sub("", text).split("[[mood:")[0].strip(), mood
+    mood=""
+    for match in TAG.finditer(text):
+        name=match[1].strip().lower()
+        action=ACTIONS.get(name,name)
+        if action in EXPRESSIONS:
+            mood=action
+            break
+    clean=TAG.sub("",text)
+    clean=re.sub(r"\[\[(?:mood|emotion|action)\s*[:：=][^\]]*$","",clean,flags=re.I)
+    return clean.strip(),mood
 
 
 def choose(reply):

@@ -52,6 +52,14 @@ class DirectorTests(unittest.TestCase):
         d.start()
         self.assertEqual(d.spoken,0)
 
+    def test_watch_commands(self):
+        for text in ("开启陪看","汐汐，打开自动陪看。","暖汐请开始游戏陪看","恢复陪看"):
+            self.assertEqual(command(text),"start")
+        for text in ("停止陪看","汐汐，关闭自动陪看","别再陪看了"):
+            self.assertEqual(command(text),"stop")
+        for text in ("不要开启陪看","开启陪看吗？","怎么打开自动陪看","她说开启陪看"):
+            self.assertFalse(command(text))
+
     def test_control(self):
         self.assertEqual(command("汐汐，安静五分钟！"),"pause")
         self.assertEqual(command("暖汐，继续吐槽。"),"resume")

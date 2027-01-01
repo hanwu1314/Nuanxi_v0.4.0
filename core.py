@@ -125,6 +125,9 @@ class Api:
         except (KeyError,IndexError,TypeError,ValueError):
             raise RuntimeError("模型没有返回可用文字；请确认模型和接口支持 Chat Completions。") from None
         val,mood=reactions.parse(val)
+        if not val and mood and not game and (jpeg is not None or not public):
+            # An animation-only response has no spoken words or history entry.
+            return reactions.Reply("",mood)
         if not val or val.upper().strip(" .!。！")=="SILENCE":
             if proactive or public:return ""
             if finish=="length":
