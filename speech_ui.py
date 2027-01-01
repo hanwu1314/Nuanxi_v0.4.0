@@ -4,8 +4,10 @@ from tkinter import ttk
 
 import bailian_tts as bt
 import secret_store
+import asr_words
+import bailian_asr as ba
 
-DEFAULTS = {"flash_voice":bt.VOICES[bt.FLASH], "plan_voice":bt.VOICES[bt.PLAN],
+DEFAULTS = {"asr_workspace":"", "asr_region":"北京", "flash_voice":bt.VOICES[bt.FLASH], "plan_voice":bt.VOICES[bt.PLAN],
             "flash_workspace":"", "flash_region":"北京", "flash_rate":"1.0",
             "plan_rate":"1.0","flash_background":False}
 
@@ -24,6 +26,8 @@ class SpeechSettings:
             name:(tk.BooleanVar if isinstance(value,bool) else tk.StringVar)(value=app.settings[name])
             for name,value in DEFAULTS.items()}
         self.keys = {route:tk.StringVar(value=secret_store.load_speech_key(route)) for route in bt.MODELS}
+        self.keys[ba.ROUTE] = tk.StringVar(value=secret_store.load_speech_key(ba.ROUTE))
+        self.mic_status = tk.StringVar()
         self.status = tk.StringVar()
         self.send_label = tk.StringVar()
         self.hint = tk.StringVar()
@@ -57,19 +61,72 @@ class SpeechSettings:
         ttk.Separator(tab).pack(fill="x",pady=5)
         ttk.Label(tab,text="麦克风识别",style="Heading.TLabel").pack(anchor="w",pady=3)
         row=ttk.Frame(tab);row.pack(fill="x",pady=3)
-        for value,name in (("off","关闭录音"),("cloud","云端识别 · 使用聊天接口")):
-            ttk.Radiobutton(row,text=name,variable=self.app.asr_backend,value=value).pack(side="left",padx=(0,16))
-        ttk.Label(tab,text="开启后，按说话键录制的音频将发送给「接口设置」中的服务商，可能收费。百炼朗读密钥仅用于合成。",
-                  wraplength=510,style="Muted.TLabel").pack(anchor="w",pady=5)
-        ttk.Button(tab,text="保存识别设置",command=self.save).pack(anchor="w",pady=4)
+        for value,name in (("off","关闭"),("cloud","DeepSeek / 聊天接口"),(ba.ROUTE,"百炼 3.1 Flash 流式")):
+            ttk.Radiobutton(row,text=name,variable=self.app.asr_backend,value=value).pack(side="left",padx=(0,12))
+        ttk.Label(tab,text="DeepSeek 选项沿用聊天接口的转写服务，停止录音后上传。百炼选项使用独立识别配置。",wraplength=510,style="Muted.TLabel").pack(anchor="w")
+        self.asr_details=f=ttk.Frame(tab)
+        row=ttk.Frame(f);row.pack(fill="x",pady=3)
+        ttk.Label(row,text="地域 ").pack(side="left")
+        ttk.Combobox(row,state="readonly",width=9,values=list(bt.REGIONS),textvariable=self.vars["asr_region"]).pack(side="left")
+        ttk.Label(row,text="  业务空间 ID ").pack(side="left")
+        ttk.Entry(row,textvariable=self.vars["asr_workspace"]).pack(side="left",fill="x",expand=True)
+        row=ttk.Frame(f);row.pack(fill="x",pady=3)
+        ttk.Label(row,text="识别 Key ").pack(side="left")
+        ttk.Entry(row,textvariable=self.keys[ba.ROUTE],width=16,show="●").pack(side="left",expand=True,fill="x")
+        ttk.Button(row,text="加密记住",command=lambda:self.store_asr(True)).pack(side="left",padx=4)
+        ttk.Button(row,text="清除",command=lambda:self.store_asr(False)).pack(side="left")
+        ttk.Button(f,text="从百炼 Flash 朗读复制地域、空间和密钥",command=self.copy_flash).pack(fill="x")
+        ttk.Label(f,text="开麦即上传，可能计费。停止后只发送最终转写。取消无法撤回已发音频。",style="Muted.TLabel",wraplength=510).pack(anchor="w",pady=4)
+        self.mic_buttons=row=ttk.Frame(tab)
+        row.pack(fill="x",pady=4)
+        ttk.Button(row,text="保存识别设置",command=self.save_mic).pack(side="left")
+        ttk.Label(row,textvariable=self.mic_status,wraplength=360).pack(side="left",padx=5)
+        self.editors=asr_words.setup(self.app,tab)
+        self.mic_changed()
+
+    def copy_flash(self):
+        for k in ("region","workspace"):
+            self.vars["asr_"+k].set(self.vars["flash_"+k].get())
+        self.keys[ba.ROUTE].set(self.keys[bt.FLASH].get())
+        self.mic_status.set("已复制到识别栏，需单独加密记住和保存。" if self.keys[ba.ROUTE].get() else "朗读栏没有 Flash 密钥，请手动填写。")
+
+    def store_asr(self,remember):
+        key=self.keys[ba.ROUTE].get().strip() if remember else ""
+        try:
+            if remember:self.asr_config()
+            secret_store.set_speech_key(ba.ROUTE,key)
+        except ValueError as e:
+            self.mic_status.set(str(e));return
+        except OSError:
+            self.mic_status.set("加密存储失败，请检查 Windows 账户。");return
+        if not remember:self.keys[ba.ROUTE].set("")
+        self.mic_status.set("识别密钥已加密记住。" if remember else "已清除识别密钥。")
+
+    def asr_config(self):
+        params=(self.vars["asr_workspace"].get().strip(),self.vars["asr_region"].get(),self.keys[ba.ROUTE].get().strip())
+        ba.validate(*params)
+        return params
+
+    def save_mic(self):
+        a=self.app
+        try:
+            if a.asr_backend.get()==ba.ROUTE:self.asr_config()
+            values=self.settings()
+        except ValueError as e:
+            self.mic_status.set(str(e));return
+        a.settings.update(asr_backend=a.asr_backend.get(),asr_backend_version=2,
+                          asr_workspace=values["asr_workspace"],asr_region=values["asr_region"])
+        self.mic_status.set("识别设置已保存，密钥需单独记住。" if a.write_settings() else "识别设置写入失败。")
 
     def mic_changed(self,*_):
         a=self.app
-        if a.asr_backend.get()!="cloud" and a.mic:
-            a.recorder.cancel()
-            a.mic=False
-            a.miclabel.set("🎙 开始说话")
-            a.status.set("录音已丢弃，未上传。")
+        if a.asr_backend.get()==ba.ROUTE:
+            self.asr_details.pack(fill="x",before=self.mic_buttons)
+        else:self.asr_details.pack_forget()
+        self.mic_status.set("")
+        if a.mic or a.job_kind=="asr":
+            a.abort_asr()
+            a.status.set("识别方式已切换，已取消当前录音和待处理结果。")
 
     def select(self,*_):
         if self.app.speaking:self.stop()

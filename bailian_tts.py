@@ -1,5 +1,8 @@
 """Bailian synthesis transports. Each action has one billing route and no automatic retries."""
 import json
+import os
+import socket
+import ssl
 import queue
 import re
 import threading
@@ -98,11 +101,58 @@ def _plan(cfg, text, emit, cancel):
         raise _failure(exc.code) from None
 
 
-def _flash(cfg, text, emit, cancel):
+def _system_proxy(host):
+    """websocket-client reads environment variables but not Windows Internet Settings."""
+    if os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY"):
+        return {}
+    raw = urllib.request.getproxies().get("https")
+    if not raw or urllib.request.proxy_bypass(host):
+        return {}
+    try:
+        proxy = urllib.parse.urlsplit(raw)
+        if proxy.scheme != "http" or not proxy.hostname or proxy.username is not None:
+            raise ValueError
+        return {"http_proxy_host":proxy.hostname, "http_proxy_port":proxy.port or 80}
+    except ValueError:
+        raise SpeechError("当前系统代理配置不支持百炼 WebSocket，请检查 HTTPS 代理设置。") from None
+
+
+def _transport_error(exc, phase):
+    # Do not expose remote messages, signed URLs, credentials or proxy addresses.
+    status = getattr(exc, "status_code", None)
+    if status == 407 or type(exc).__name__ == "WebSocketProxyException":
+        return SpeechError("百炼代理连接失败，请检查系统代理是否运行、是否需要登录。")
+    if status:
+        return _failure(status)
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLError):
+        return SpeechError("百炼安全连接失败，请检查系统时间和证书信任设置。")
+    if isinstance(reason, socket.gaierror):
+        return SpeechError("百炼域名解析失败，请检查网络、业务空间 ID 和地域。")
+    if isinstance(reason, TimeoutError) or type(exc).__name__ == "WebSocketTimeoutException":
+        return SpeechError(f"百炼{phase}超时，请检查网络和系统代理。")
+    if isinstance(reason, ConnectionRefusedError):
+        return SpeechError("百炼连接被拒绝，请检查网络和系统代理是否运行。")
+    if isinstance(exc, (json.JSONDecodeError, UnicodeError)):
+        return SpeechError("百炼返回的数据格式异常，无法读取语音。")
+    return SpeechError(f"百炼{phase}失败，请检查网络和系统代理。")
+
+
+def _connect_flash(cfg):
     import websocket
     host = cfg.workspace + "." + REGIONS[cfg.region] + ".maas.aliyuncs.com"
-    ws = websocket.create_connection("wss://" + host + "/api-ws/v1/inference",
-        header={"Authorization":"Bearer " + cfg.key}, timeout=12, redirect_limit=0)
+    try:
+        return websocket.create_connection("wss://" + host + "/api-ws/v1/inference",
+            header={"Authorization":"Bearer " + cfg.key}, timeout=12, redirect_limit=0,
+            **_system_proxy(host))
+    except SpeechError:
+        raise
+    except Exception as exc:
+        raise _transport_error(exc, "实时连接") from None
+
+
+def _flash(cfg, text, emit, cancel):
+    ws = _connect_flash(cfg)
     task = uuid.uuid4().hex
     started = False
 
@@ -143,7 +193,8 @@ def _flash(cfg, text, emit, cancel):
             if started and cancel.is_set():
                 send("finish-task", {"input":{"directive":"cancel"}})
         finally:
-            ws.close(timeout=.2)
+            try:ws.close(timeout=.2)
+            except Exception:pass  # Closing a finished socket must not obscure the task result.
 
 
 def speak(cfg, text, cancel):
@@ -184,8 +235,7 @@ def speak(cfg, text, cancel):
         except SpeechError as exc:
             put(exc)
         except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            put(_failure(status) if status else SpeechError("百炼连接或音频读取失败，请检查网络与服务设置。"))
+            put(_transport_error(exc, "音频读取" if size else "合成响应"))
 
     stream = sd.RawOutputStream(samplerate=RATE, channels=1, dtype="int16", latency="low")
     first, tail = None, b""
@@ -219,7 +269,10 @@ def speak(cfg, text, cancel):
             for pos in range(0, size, 960):
                 if cancel.is_set():
                     return None
-                stream.write(block[pos:min(pos+960, size)])
+                chunk = block[pos:min(pos+960, size)]
+                if hasattr(cancel, "pulse"):
+                    cancel.pulse(chunk)
+                stream.write(chunk)
     finally:
         stopped.set()
         try:

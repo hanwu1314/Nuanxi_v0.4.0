@@ -24,6 +24,9 @@ class ChatProfiles(unittest.TestCase):
         interp = tk.Tcl()
         a = self.a = app.App.__new__(app.App)
         a.busy = a.mic = a.speaking = False
+        a.comments = app.companion.Commentary()
+        a.companion = app.companion.Companion({})
+        a.companion.topic = "private"
         a.history = ["private"]
         a.speech_ui = SimpleNamespace(last="private")
         a.stop_watch = Mock()
@@ -71,7 +74,7 @@ class ChatProfiles(unittest.TestCase):
         a = self.a
         a.deepseek_preset()
         self.assertEqual(a.key.get(), "saved-deepseek")
-        self.assertFalse(a.history or a.speech_ui.last)
+        self.assertFalse(a.history or a.speech_ui.last or a.companion.topic)
         a.openai_preset()
         self.assertEqual((a.key.get(), a.model.get()), ("saved-compatible","sample-chat"))
         a.official_openai_preset()

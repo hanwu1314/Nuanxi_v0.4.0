@@ -108,7 +108,7 @@ def forget_key(endpoint):
 
 
 def _speech_scope(route):
-    if route not in ("bailian_flash", "bailian_plan"):
+    if route not in ("bailian_flash", "bailian_plan", "bailian_asr"):
         raise ValueError("未知语音服务。")
     return "speech:" + route
 

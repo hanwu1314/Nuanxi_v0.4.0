@@ -14,7 +14,10 @@ video,#idleFallback{width:min(100%,640px);height:auto;min-height:0;max-height:78
 </main><script>
 const pet=document.getElementById('pet'),caption=document.getElementById('caption'),words=document.getElementById('words'),speaker=document.getElementById('speaker'),credit=document.getElementById('credit');
 const idleFallback=document.getElementById('idleFallback');
-let current='',character=true,connected=false,videoReady=false,lastAttempt=0;const allowed=new Set(['idle','think','talk','happy','surprise','sleep']);
+let current='',character=true,connected=false,videoReady=false,lastAttempt=0;const allowed=new Set(['idle','think','talk','happy','surprise','sleep','boba','hair','shy','angry','laugh','deadpan','peek','popcorn','wave','heart','stretch','read','console','photo','cheer','sing','listen','nod','shake','puzzled','pat','lift','wiggle','land','hurt','cry','dream','yawn' ,'nap','wake']);
+for(const doll of ['grok','kimi','doubao','minimax','glm','claude','chatgpt','gemini','qianwen']){
+  allowed.add('nap_'+doll);allowed.add('wake_'+doll);
+}
 function showIdentity(){
   pet.style.display=character&&connected&&videoReady?'block':'none';
   idleFallback.style.display=(!character||!connected||!videoReady)?'block':'none';
@@ -22,6 +25,7 @@ function showIdentity(){
 function hideCaption(){words.textContent='';speaker.textContent='暖汐';caption.style.visibility='hidden';}
 function loadMode(n){
   current=n;videoReady=false;lastAttempt=Date.now();showIdentity();
+  pet.loop=!['happy','surprise','land','wake','yawn','stretch'].includes(n.split('_')[0]);
   pet.src='/assets/'+n+'.webm';pet.play().catch(()=>{});
 }
 pet.addEventListener('playing',()=>{videoReady=true;showIdentity()});
@@ -34,12 +38,12 @@ function apply(s){
   let n=allowed.has(s.mode)?s.mode:'idle';
   if(character){
     if(current!==n||(pet.error&&Date.now()-lastAttempt>2500))loadMode(n);
-    else if(pet.paused)pet.play().catch(()=>{});
+    else if(pet.paused&&!pet.ended)pet.play().catch(()=>{});
   }else{pet.pause();current='';videoReady=false;}
   showIdentity();
-  words.textContent=s.caption||'';speaker.textContent=s.speaker?('回复 '+s.speaker):'暖汐';caption.style.visibility=s.caption?'visible':'hidden';
+  words.textContent=s.page??s.caption??'';words.style.whiteSpace='pre-line';speaker.textContent=s.speaker?('回复 '+s.speaker):'暖汐';caption.style.visibility=s.caption?'visible':'hidden';
   caption.style.flexShrink='0';
-  caption.style.fontSize=words.textContent.length>96?'16px':words.textContent.length>50?'19px':'22px';
+  caption.style.fontSize='clamp(12px, 4vw, 22px)';
 }
 function disconnected(){
   // Keep the last confirmed identity; use the preloaded Q-version idle image.
@@ -51,7 +55,7 @@ async function tick(){
   const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),750);
   try{let r=await fetch('/state',{cache:'no-store',signal:controller.signal});if(!r.ok)throw Error();apply(await r.json())}
   catch{disconnected()}
-  finally{clearTimeout(timer);setTimeout(tick,300)}
+  finally{clearTimeout(timer);setTimeout(tick,120)}
 }
 showIdentity();
 tick();

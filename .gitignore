@@ -18,6 +18,7 @@ build/
 WhaleBuddy/
 settings*.json
 memory*.json
+asr_words.json
 api_keys*.json
 *.dpapi
 *.pem
